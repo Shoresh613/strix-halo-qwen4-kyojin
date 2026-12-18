@@ -1,0 +1,16 @@
+step,power_mode,prompt,tokens,ms,tok_s
+generic paths,quiet*,swedish prose,512,25121.2,20.38
+generic paths,quiet*,python LRU cache,512,17103.8,29.93
+generic paths,quiet*,garden plan,512,25136.4,20.37
+fused MoE,quiet*,swedish prose,512,22207.2,23.06
+fused MoE,quiet*,python LRU cache,512,14129.4,36.24
+fused MoE,quiet*,garden plan,512,21509.8,23.8
+dense K8 attention,quiet*,swedish prose,512,11461.2,44.67
+dense K8 attention,quiet*,python LRU cache,512,9305.8,55.02
+dense K8 attention,quiet*,garden plan,512,12182.5,42.03
+"merged projections, PLE, WIDE8=0",quiet*,swedish prose,512,10916.1,46.9
+"merged projections, PLE, WIDE8=0",quiet*,python LRU cache,512,7851.0,65.22
+"merged projections, PLE, WIDE8=0",quiet*,garden plan,512,11756.4,43.55
+board in performance mode,performance,swedish prose,512,9356.9,54.72
+board in performance mode,performance,python LRU cache,512,6682.1,76.62
+board in performance mode,performance,garden plan,512,10108.1,50.65

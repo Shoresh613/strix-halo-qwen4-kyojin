@@ -1,0 +1,152 @@
+diff --git a/exllamav3/modules/ple_fn/ple_hip.py b/exllamav3/modules/ple_fn/ple_hip.py
+index 9bec12e..3a115ff 100644
+--- a/exllamav3/modules/ple_fn/ple_hip.py
++++ b/exllamav3/modules/ple_fn/ple_hip.py
+@@ -9,6 +9,9 @@ from exllamav3.util.hip_lib import load_hip_runtime
+ _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ple_hip.hip")
+ _state = {}
+ HS, DD, ST = 4, 2560, 9
++# hidden sizes the kernels are built for (-DDD=...): Qwen3.8 Flash-Next and Qwen4-35B-A3B. Checked against an fp32 torch
++# evaluation by tests/test_ple_hip_widths.py; add a width only together with that check.
++WIDTHS = (2560, 2048)
+ _FUNCS = ("ple_rs", "ple_gate", "ple_norm_conv", "ple_copy_state", "ple_conv_out", "deinterleave_qg")
+ 
+ 
+@@ -16,10 +19,12 @@ def _hipcc():
+     return hip_compiler.hipcc()
+ 
+ 
+-def compile_hsaco(arch="gfx1151", src_path=None):
++def compile_hsaco(arch="gfx1151", src_path=None, width=DD):
+     src_path = src_path or _SRC
+     src = open(src_path, "rb").read()
+     flags = ["--genco", f"--offload-arch={arch}", "-O3", "-ffp-contract=off"]
++    if width != DD:
++        flags.append(f"-DDD={width}")
+     flags += hip_compiler.gcc_flags()
+     tag = hashlib.sha1(src + " ".join(flags).encode() + b"\0" + hip_compiler.key().encode()).hexdigest()[:16]
+     cache = os.path.join(os.path.expanduser("~/.cache/exllamav3"), f"ple_{arch}_{tag}.hsaco")
+@@ -33,12 +38,12 @@ def compile_hsaco(arch="gfx1151", src_path=None):
+     return cache
+ 
+ 
+-def _load(device=None):
++def _load(device=None, width=DD):
+     dev = select_device(device)
+-    key = (dev, "")
++    key = (dev, "" if width == DD else width)
+     if key in _state:
+         return _state[key]
+-    cache = compile_hsaco(device_arch(dev))
++    cache = compile_hsaco(device_arch(dev), width=width)
+     lib = load_hip_runtime()
+     torch.cuda.init()
+     mod = ctypes.c_void_p()
+@@ -55,9 +60,9 @@ def _load(device=None):
+     return fns
+ 
+ 
+-def _launch(name, grid, block, args):
++def _launch(name, grid, block, args, width=DD):
+     device = next((a.device for a in args if isinstance(a, torch.Tensor)), None)
+-    fn = _load(device)[name]
++    fn = _load(device, width)[name]
+     cargs = []
+     for a in args:
+         if isinstance(a, torch.Tensor):
+@@ -89,7 +94,7 @@ def supported(*args, **kwargs):
+         return device_supported(device, GFX115_ARCHS)
+     key, value, streams, conv_state, norm_w, conv_w, constant_scale, hc_mult, hidden = args
+     # Shapes and dtypes the kernels were proved for (everything else keeps the torch reference).
+-    if hc_mult != HS or hidden != DD or constant_scale != 1.0:
++    if hc_mult != HS or hidden not in WIDTHS or constant_scale != 1.0:
+         return False
+     if not device_supported(key.device, GFX115_ARCHS):
+         return False
+@@ -98,9 +103,9 @@ def supported(*args, **kwargs):
+         return False
+     if key.dtype != torch.half or value.dtype != torch.half or streams.dtype != torch.float or conv_w.dtype != torch.half:
+         return False
+-    if any(w.dtype != torch.bfloat16 or w.numel() != HS * DD for w in norm_w):
++    if any(w.dtype != torch.bfloat16 or w.numel() != HS * hidden for w in norm_w):
+         return False
+-    if conv_w.numel() != HS * DD * 4:
++    if conv_w.numel() != HS * hidden * 4:
+         return False
+     if conv_state is not None and (conv_state.dtype != torch.half or not conv_state.is_contiguous()):
+         return False
+@@ -115,23 +120,24 @@ def ple_chain(key, value, streams, conv_state, norm_key_w, norm_query_w, norm_co
+     Returns delta (B, S, H, D) fp32 and conv_stream (B, H*D, 9 + S) half, bitwise equal to the torch chain.
+     """
+     B, S = streams.shape[:2]
++    D = streams.shape[-1]
+     RT, RH = B * S, B * S * HS
+     dev = streams.device
+     if delta is None:
+         delta = torch.empty_like(streams)
+     if conv_stream is None:
+-        conv_stream = torch.empty((B, HS * DD, ST + S), dtype=torch.half, device=dev)
++        conv_stream = torch.empty((B, HS * D, ST + S), dtype=torch.half, device=dev)
+     rs = torch.empty(2 * RH, dtype=torch.float, device=dev)
+     gs = torch.empty(RH, dtype=torch.float, device=dev)
+     eps = float(eps); gate_scale = float(gate_scale)
+     nrow = 2 * RH
+-    _launch("ple_rs", ((nrow + 7) // 8,), 256, (key, streams, rs, RH, eps))
+-    _launch("ple_gate", ((RH + 63) // 64,), 64, (key, streams, rs, norm_key_w, norm_query_w, gs, RH, gate_scale))
+-    _launch("ple_norm_conv", ((RT + 63) // 64, HS), 256, (value, gs, norm_conv_w, conv_stream, RT, S, eps))
+-    n = B * HS * DD * ST
++    _launch("ple_rs", ((nrow + 7) // 8,), 256, (key, streams, rs, RH, eps), D)
++    _launch("ple_gate", ((RH + 63) // 64,), 64, (key, streams, rs, norm_key_w, norm_query_w, gs, RH, gate_scale), D)
++    _launch("ple_norm_conv", ((RT + 63) // 64, HS), 256, (value, gs, norm_conv_w, conv_stream, RT, S, eps), D)
++    n = B * HS * D * ST
+     cs = conv_state if conv_state is not None else conv_stream
+-    _launch("ple_copy_state", ((n + 255) // 256,), 256, (cs, conv_stream, B, S, 1 if conv_state is not None else 0))
+-    _launch("ple_conv_out", (HS * DD // 64, (S + 63) // 64, B), 256, (conv_stream, conv_w, value, gs, delta, S))
++    _launch("ple_copy_state", ((n + 255) // 256,), 256, (cs, conv_stream, B, S, 1 if conv_state is not None else 0), D)
++    _launch("ple_conv_out", (HS * D // 64, (S + 63) // 64, B), 256, (conv_stream, conv_w, value, gs, delta, S), D)
+     if dbg is not None:
+         dbg.update(rs=rs, gs=gs)
+     return delta, conv_stream
+diff --git a/tests/test_ple_hip_widths.py b/tests/test_ple_hip_widths.py
+new file mode 100644
+index 0000000..558ad40
+--- /dev/null
++++ b/tests/test_ple_hip_widths.py
+@@ -0,0 +1,37 @@
++"""ple_hip.hip against an independent torch evaluation for every built width (needs a gfx11.5 ROCm GPU)."""
++import pytest
++import torch
++
++pytestmark = [pytest.mark.gpu, pytest.mark.ext]
++
++
++@pytest.mark.parametrize("D", (2560, 2048))
++@pytest.mark.parametrize("S", (1, 2, 3, 4, 5, 8, 63, 64, 65, 700))
++def test_ple_chain_matches_torch(D, S):
++    from exllamav3.modules.ple_fn import ple_hip
++    if not ple_hip.supported(torch.device("cuda:0")):
++        pytest.skip("gfx11.5 only")
++    H, eps, gs, dev = 4, 1e-6, 1.0 / D ** 0.5, "cuda:0"
++    gen = torch.Generator(device=dev).manual_seed(D + S)
++    rnd = lambda *shape: torch.randn(shape, device=dev, generator=gen)
++    key, value = rnd(S, H * D).half(), rnd(S, D).half()
++    streams = rnd(1, S, H, D) * 3
++    wk, wq, wc = ((rnd(H * D) * 0.1).to(torch.bfloat16) for _ in range(3))
++    cw = (rnd(H * D, 1, 4) * 0.3).half()
++
++    def norm(x, w):     # GroupedRMSNorm: rms per stream, weight applied as 1 + w
++        x = x.float().clamp(min=-65504.0, max=65504.0)
++        return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * (w.view(H, D).float() + 1.0)
++    for state in (None, rnd(1, H * D, 9).half()):
++        delta, stream = ple_hip.ple_chain(key, value, streams, state, wk, wq, wc, cw, eps, gs)
++        k, q = norm(key.view(1, S, H, D), wk), norm(streams, wq)
++        g = (q.double() * k.double()).sum(-1).float() * gs
++        g = torch.sigmoid(torch.sign(g) * g.abs().clamp_min(1e-6).sqrt())
++        gated = g[..., None] * value.view(1, S, 1, D).float()
++        n = norm(gated, wc).half().flatten(-2).transpose(1, 2)
++        full = torch.cat((state if state is not None else torch.zeros_like(n[:, :, :1]).expand(-1, -1, 9), n), -1)
++        assert stream.shape == full.shape
++        torch.testing.assert_close(stream.float(), full.float(), rtol=2e-3, atol=2e-5)
++        conv = torch.nn.functional.conv1d(full.float(), cw.float(), groups=H * D, dilation=3)
++        ref = gated + torch.nn.functional.silu(conv).transpose(1, 2).reshape(1, S, H, D)
++        torch.testing.assert_close(delta, ref, rtol=2e-3, atol=2e-3)

@@ -1,0 +1,337 @@
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cu b/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cu
+index 2d98a3b..5b3187a 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_fused.cu
+@@ -102,7 +102,7 @@ template <class S> void mf_launch
+ }
+ }  // namespace
+ 
+-#define MF_SHAPES(X) X(mf::QwenShape) X(mf::SmallTestShape) X(mf::SmallK3Shape) X(mf::QwenK3S4) X(mf::QwenK3S5) X(mf::QwenK4S4) X(mf::QwenK4S5) X(mf::SmallK3S4) X(mf::SmallK3S5) X(mf::SmallK4S4) X(mf::SmallK4S5) X(mf::QwenK6S6) X(mf::SmallK6S6) X(mf::QwenK6S8) X(mf::SmallK6S8) X(mf::QwenK4S6) X(mf::QwenK5S6) X(mf::SmallK4S6) X(mf::SmallK5S6)
++#define MF_SHAPES(X) X(mf::QwenShape) X(mf::SmallTestShape) X(mf::SmallK3Shape) X(mf::QwenK3S4) X(mf::QwenK3S5) X(mf::QwenK4S4) X(mf::QwenK4S5) X(mf::SmallK3S4) X(mf::SmallK3S5) X(mf::SmallK4S4) X(mf::SmallK4S5) X(mf::QwenK6S6) X(mf::SmallK6S6) X(mf::QwenK6S8) X(mf::SmallK6S8) X(mf::QwenK4S6) X(mf::QwenK5S6) X(mf::SmallK4S6) X(mf::SmallK5S6) X(mf::Qwen4K4S8) X(mf::SmallK4S8)
+ 
+ bool exl3_moe_fused_supported(int64_t D, int64_t H, int64_t LR, int64_t NEXP, int64_t TOPK, int64_t INTER, int64_t RB, int64_t SB)
+ {
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_fused9.cu b/exllamav3/exllamav3_ext/quant/exl3_moe_fused9.cu
+index ee7fb56..5e27f9f 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_fused9.cu
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_fused9.cu
+@@ -117,6 +117,7 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
+         XW(mf::QwenShape) XW(mf::SmallTestShape) XW(mf::QwenK3S4) XW(mf::QwenK3S5) XW(mf::QwenK4S4) XW(mf::QwenK4S5)
+         XW(mf::SmallK3S4) XW(mf::SmallK3S5) XW(mf::SmallK4S4) XW(mf::SmallK4S5)
+         XW(mf::QwenK4S6) XW(mf::QwenK5S6) XW(mf::SmallK4S6) XW(mf::SmallK5S6)
++        XW(mf::Qwen4K4S8) XW(mf::SmallK4S8)
+ #undef XW
+         TORCH_CHECK(false, "mf9: shape not instantiated for wide launches");
+     }
+@@ -147,6 +148,7 @@ void mf9_half(at::Tensor& x, const at::Tensor& fn, const at::Tensor& fn_scale, c
+         return;
+     }
+     X9D(mf::QwenK4S6) X9D(mf::QwenK5S6) X9D(mf::SmallK4S6) X9D(mf::SmallK5S6)
++    X9D(mf::Qwen4K4S8) X9D(mf::SmallK4S8)
+     X9D(mf::SmallK3S4) X9D(mf::SmallK3S5) X9D(mf::SmallK4S4) X9D(mf::SmallK4S5)
+ #undef X9D
+     TORCH_CHECK(false, "mf9: shape not instantiated");
+diff --git a/exllamav3/exllamav3_ext/quant/exl3_moe_fused_idx.h b/exllamav3/exllamav3_ext/quant/exl3_moe_fused_idx.h
+index 2be703e..0b453de 100644
+--- a/exllamav3/exllamav3_ext/quant/exl3_moe_fused_idx.h
++++ b/exllamav3/exllamav3_ext/quant/exl3_moe_fused_idx.h
+@@ -51,6 +51,9 @@ struct SmallK6S6 { static constexpr int D = 256, H = 4, LR = 32, NEXP = 64, TOPK
+ // Experimental six-bit routed / eight-bit shared experts; Python serving requires EXL3_MOE_FUSED_K6S8=1.
+ struct QwenK6S8 : QwenK6S6 { static constexpr int SB = 8; };
+ struct SmallK6S8 : SmallK6S6 { static constexpr int SB = 8; };
++// Qwen4-35B-A3B: both the target and its MTP layer use routed K4 / shared K8.
++struct Qwen4K4S8 { static constexpr int D = 2048, H = 4, LR = 256, NEXP = 256, TOPK = 8, INTER = 512, RB = 4, SB = 8; };
++struct SmallK4S8 { static constexpr int D = 256, H = 4, LR = 32, NEXP = 64, TOPK = 4, INTER = 128, RB = 4, SB = 8; };
+ struct SmallK4S5 { static constexpr int D = 256, H = 4, LR = 32, NEXP = 64, TOPK = 4, INTER = 128, RB = 4, SB = 5; };
+ // 4 bpw and 5 bpw routed experts with a K6 shared expert (the layout of the public 4.05 bpw pack; K5S6 is its 5 bpw sibling), and small twins
+ struct QwenK4S6 { static constexpr int D = 2560, H = 4, LR = 320, NEXP = 512, TOPK = 10, INTER = 640, RB = 4, SB = 6; };
+diff --git a/exllamav3/modules/moe_fused.py b/exllamav3/modules/moe_fused.py
+index 4c801de..ba5abdb 100644
+--- a/exllamav3/modules/moe_fused.py
++++ b/exllamav3/modules/moe_fused.py
+@@ -5,6 +5,9 @@ rounds): HC dots + finalize, router, top-k, expert gate/up/down VALU matvecs on
+ shared expert, gated-residual apply in place on the stack. Kernel: quant/exl3_moe_fused.cuh. Byte-identical to the flag-off engine at R > 1
+ and row-identical at R = 1 (one reduction order for every R, same as EXL3_MOE_VALU).
+ 
++Qwen4 K4/K8: decode and verify rows are bitwise row-invariant. Its expert projections can round differently from the ordinary
++FP16 path; tests/moe_fused/qwen4_model_parity.py bounds the MLP error independently of the residual.
++
+ Weights (core5): the kernel reads the engine's own trellis tensors through pointer tables (layout "native", zero extra memory). The
+ EXL3_MOE_FUSED_LAYOUT=repack option builds the older 32-column-group copy for A/B timing (extra memory, reported by `extra_bytes`).
+ Only the router / shared-gate weights are copied when they are not already contiguous half.
+@@ -66,6 +69,20 @@ def _k6s8_support_reason(mlp) -> str | None:
+     return None
+ 
+ 
++def _k4s8_support_reason(mlp) -> str | None:
++    """The pointer-table kernel has one bit width per expert class."""
++    shared = getattr(mlp, "shared_experts", None)
++    if (_first_k(mlp), _first_k(shared)) != (4, 8):
++        return None
++    for module, bits in ((mlp, 4), (shared, 8)):
++        for projections in (module.gates, module.ups, module.downs):
++            for projection in projections:
++                inner = getattr(projection, "inner", None)
++                if getattr(inner, "K", None) != bits or not getattr(inner, "mul1", False) or getattr(inner, "mcg", True):
++                    return "K4/K8 fusion needs uniform K4 routed / K8 shared mul1 projections"
++    return None
++
++
+ def _rep(tr: torch.Tensor) -> torch.Tensor:
+     """(kt, nt, nw) int16 trellis -> (nt/2, kt, 2*nw) int16: one 32-column group per leading index, k-slice major."""
+     kt, nt, nw = tr.shape
+@@ -78,6 +95,10 @@ def _rep(tr: torch.Tensor) -> torch.Tensor:
+ K6S8_WIDE_SHAPES = ((2560, 4, 320, 512, 10, 640, 6, 8),
+                     (256, 4, 32, 64, 4, 128, 6, 8))
+ 
++# Only these K4/K8 shapes have native wide instantiations (target/MTP and synthetic twin).
++QWEN4_WIDE_SHAPES = ((2048, 4, 256, 256, 8, 512, 4, 8),
++                     (256, 4, 32, 64, 4, 128, 4, 8))
++
+ 
+ def _route_trace(fh, rows: int) -> None:
+     """EXL3_ROUTE_TRACE (diagnostic, see block_sparse_mlp._RouteTrace): record the experts the fused half-layer selected this launch,
+@@ -114,7 +135,7 @@ class FusedMoEHalf:
+             return "experts are not one linear each"
+         if any(getattr(getattr(m, "inner", None), "K", None) is None for m in (mlp.gates[0], mlp.ups[0], mlp.downs[0])):
+             return "experts are not EXL3 trellis linears (e.g. GGUF ForeignLinear experts)"
+-        return _k6s8_support_reason(mlp)
++        return _k6s8_support_reason(mlp) or _k4s8_support_reason(mlp)
+ 
+     def __init__(self, block):
+         t0 = time.time()
+@@ -227,7 +248,7 @@ class FusedMoEHalf:
+         k6s8 = (os.environ.get("EXL3_MOE_R8_K6S8", "0") == "1"
+                 and self.shape in K6S8_WIDE_SHAPES
+                 and (v & ~0x1000) == 0x160000)
+-        return bool(self.native and ((self.RB <= 5 and self.SB <= 5) or k6s8)
++        return bool(self.native and ((self.RB <= 5 and self.SB <= 5) or k6s8 or self.shape in QWEN4_WIDE_SHAPES)
+                     and hasattr(torch.ops, "mf9") and hasattr(torch.ops.mf9, "half")
+                     and (v & 0x1f0000) == 0x160000 and not MF9["timing"])
+ 
+diff --git a/tests/moe_fused/moe8_bounds.cpp b/tests/moe_fused/moe8_bounds.cpp
+index c1784a5..22faa28 100644
+--- a/tests/moe_fused/moe8_bounds.cpp
++++ b/tests/moe_fused/moe8_bounds.cpp
+@@ -185,6 +185,8 @@ int main()
+     prove<QwenShape>("Qwen"); prove<QwenK3S4>("QwenK3S4"); prove<QwenK4S5>("QwenK4S5"); prove<SmallTestShape>("SmallTest"); prove<SmallK4S4>("SmallK4S4"); prove<SmallK3S5>("SmallK3S5");
+     prove<Wide<QwenK6S8>>("Wide QwenK6S8");
+     prove<Wide<SmallK6S8>>("Wide SmallK6S8");
++    prove<Wide<Qwen4K4S8>>("Wide Qwen4K4S8");
++    prove<Wide<SmallK4S8>>("Wide SmallK4S8");
+     printf("checks %lld fails %lld\n", checks, fails);
+     return fails ? 1 : 0;
+ }
+diff --git a/tests/moe_fused/moe8_k6k8_synth.py b/tests/moe_fused/moe8_k6k8_synth.py
+index 7c49b54..4dde6c3 100644
+--- a/tests/moe_fused/moe8_k6k8_synth.py
++++ b/tests/moe_fused/moe8_k6k8_synth.py
+@@ -1,6 +1,6 @@
+-"""Check K6/K8 wide launches on synthetic weights. Requires a ROCm GPU.
++"""Check K4/K8 and K6/K8 wide launches on synthetic weights. Requires a ROCm GPU.
+ 
+-SHAPE=small or real; GS=0 or 1; SEED sets the random seed.
++SHAPE=small, real or qwen4; GS=0 or 1; SEED sets the random seed.
+ This check also measures wide and split launch times.
+ """
+ import os, sys, torch
+@@ -8,9 +8,9 @@ TREE = os.environ.get('EXL3_TREE', os.path.abspath(os.path.join(os.path.dirname(
+ import exllamav3
+ from exllamav3.ext import exllamav3_ext as ext
+ assert exllamav3.__file__.startswith(TREE)
+-RBSB = {'k6s8': (6, 8), 'k24': (2, 4), 'k3s4': (3, 4), 'k3s5': (3, 5), 'k4s4': (4, 4), 'k4s5': (4, 5)}[os.environ.get('SYNTH', 'k6s8')]
++RBSB = {'k4s8': (4, 8), 'k6s8': (6, 8), 'k24': (2, 4), 'k3s4': (3, 4), 'k3s5': (3, 5), 'k4s4': (4, 4), 'k4s5': (4, 5)}[os.environ.get('SYNTH', 'k6s8')]
+ KIND = os.environ.get('SHAPE', 'small')
+-D, H, LR, NEXP, TOPK, INTER = (256, 4, 32, 64, 4, 128) if KIND == 'small' else (2560, 4, 320, 512, 10, 640)
++D, H, LR, NEXP, TOPK, INTER = (256, 4, 32, 64, 4, 128) if KIND == 'small' else ((2048, 4, 256, 256, 8, 512) if KIND == 'qwen4' else (2560, 4, 320, 512, 10, 640))
+ RB, SB = RBSB
+ SHAPE = (D, H, LR, NEXP, TOPK, INTER, RB, SB)
+ assert ext.exl3_moe_fused_supported(*SHAPE), SHAPE
+@@ -102,10 +102,13 @@ mf.R8['on'] = True
+ mf.MF9.update(variant=0x160000, timing=0, tk2=True)
+ for R in (5, 6, 7, 8):
+     x = base[:R].view(2, 4, H, D) if R == 8 else base[:R].view(1, R, H, D)
+-    os.environ['EXL3_MOE_R8_K6S8'] = '0'
+-    assert not obj._wide_ok()
++    if RB == 6:
++        os.environ['EXL3_MOE_R8_K6S8'] = '0'
++        assert not obj._wide_ok()
++    mf.R8['on'] = False
+     a = obj(x.clone()).clone()
+     os.environ['EXL3_MOE_R8_K6S8'] = '1'
++    mf.R8['on'] = True
+     assert obj._wide_ok()
+     before = mf.R8['calls']
+     b = obj(x.clone())
+@@ -150,4 +153,4 @@ for label in ('random', 'dup_all'):
+ for a, b in zip(ro, ro_ref):
+     assert torch.equal(a, b), 'read-only input modified'
+ assert bool((ws[off[-1]:] == 0xAB).all()), 'workspace overrun'
+-print('PASS: wide K6/K8 synthetic parity, guards, repeatability, dispatch and timing', flush=True)
++print('PASS: wide', RBSB, 'synthetic parity, guards, repeatability, dispatch and timing', flush=True)
+diff --git a/tests/moe_fused/qwen4_model_parity.py b/tests/moe_fused/qwen4_model_parity.py
+new file mode 100644
+index 0000000..d28dac3
+--- /dev/null
++++ b/tests/moe_fused/qwen4_model_parity.py
+@@ -0,0 +1,89 @@
++"""Compare Qwen4's fused MLP halves against the ordinary engine on actual weights.
++
++Run with the Strix Halo environment and a free GPU; EXL3_TEST_MODEL is the pack directory. Tests all
++40 target blocks and the MTP block at decode/verify row counts and two scales.
++"""
++import json
++import os
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[2]
++sys.path.insert(0, str(ROOT / 'tools/qwen'))
++os.environ['EXL3_ROW_INV_GROUPS'] = '1'
++import torch
++import serve
++
++engine = serve.QwenEngine(os.environ['EXL3_TEST_MODEL'],
++                         ctx=4096, sessions=4, vision=False, cache_bits=8,
++                         max_chunk_size=256)
++from exllamav3.modules.moe_fused import FusedMoEHalf
++blocks = [(label, block) for label, model in [('target', engine.model), ('mtp', engine.draft_model)]
++          for block in model.modules if getattr(block, 'mlp_hc', None) is not None]
++assert len(blocks) == 41, len(blocks)
++torch.manual_seed(20261218)
++checks = 0
++worst = 0.0
++worst_mlp_rms = 0.0
++exact = 0
++with torch.inference_mode():
++    for label, block in blocks:
++        fh = FusedMoEHalf(block)
++        assert fh.supported and fh._wide_ok(), (label, block.key, fh.shape)
++        block._moe_fused_on = False
++        original = block.mlp.forward
++        captured = {}
++        def capture(x, params, *args, **kwargs):
++            value = original(x, params, *args, **kwargs)
++            captured['mixed'] = x.clone()
++            captured['y'] = value.clone()
++            return value
++        block.mlp.forward = capture
++        for scale in (0.25, 2.0):
++            base = torch.randn(1, 8, fh.H, fh.D, device=fh.dev) * scale
++            refs, mixed, ys, selected, weights = [], [], [], [], []
++            for i in range(8):
++                refs.append(block._forward_mlp(base[:, i:i+1].clone(), None, {}))
++                mixed.append(captured['mixed'])
++                ys.append(captured['y'])
++                ids, wts = block.mlp.routing_fn(1, block.mlp.routing_cfg,
++                                               captured['mixed'].reshape(1, fh.D), {})
++                selected.append(ids.clone())
++                weights.append(wts.clone())
++            reference = torch.cat(refs, dim=1)
++            ref_mixed = torch.cat(mixed, dim=1)
++            ref_y = torch.cat(ys, dim=1)
++            ref_ids, ref_weights = torch.cat(selected), torch.cat(weights)
++            singles = torch.cat([fh(base[:, i:i+1].clone()) for i in range(8)], dim=1)
++            for rows in (1, 2, 4, 5, 8):
++                actual = fh(base[:, :rows].contiguous().clone())
++                torch.cuda.synchronize()
++                expected = reference[:, :rows]
++                # Lossless speculation requires exactly the same bits at every batch size.
++                assert torch.equal(actual, singles[:, :rows]), (label, block.key, rows, 'row invariance')
++                m = fh.ws_view('mixed', rows)[:rows*fh.D].view_as(ref_mixed[:, :rows])
++                assert torch.equal(m, ref_mixed[:, :rows]), (label, block.key, rows, 'HC input')
++                sel = fh.ws_view('seldbg', rows)
++                assert torch.equal(sel[:rows*fh.TOPK].view(rows, fh.TOPK), ref_ids[:rows]), (label, block.key, rows, 'expert IDs')
++                offset = 128 if rows > 4 else 64
++                w = sel[offset:offset+rows*fh.TOPK].to(torch.int16).view(torch.half).view(rows, fh.TOPK)
++                torch.testing.assert_close(w, ref_weights[:rows], rtol=1e-3, atol=1e-5)
++                y = fh.ws_view('ydbg', rows)[:rows*fh.D].view_as(ref_y[:, :rows])
++                # Different FP16 expert projection/activation paths can round differently.
++                # Bound error in the MLP itself so the larger residual cannot hide a defect.
++                e = ref_y[:, :rows]
++                rel = float(((y-e).square().mean() / e.square().mean().clamp_min(1e-12)).sqrt())
++                assert rel <= 1e-3, (label, block.key, rows, 'MLP relative RMS error', rel)
++                worst_mlp_rms = max(worst_mlp_rms, rel)
++                diff = float((actual-expected).abs().max())
++                worst = max(worst, diff)
++                exact += int(torch.equal(actual, expected))
++                torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
++                checks += 1
++        block.mlp.forward = original
++        print(json.dumps({'block': f'{label}:{block.key}', 'checks': checks,
++                          'worst_abs': worst, 'worst_mlp_relative_rms': worst_mlp_rms,
++                          'reference_bitwise_exact': exact}), flush=True)
++print(json.dumps({'status': 'PASS', 'checks': checks, 'blocks': len(blocks),
++                  'row_invariance': 'bitwise exact', 'reference_bitwise_exact': exact,
++                  'worst_abs': worst, 'worst_mlp_relative_rms': worst_mlp_rms}), flush=True)
+diff --git a/tests/test_moe_fused_wide_k6k8_cpu.py b/tests/test_moe_fused_wide_k6k8_cpu.py
+index b0e0175..047a3ca 100644
+--- a/tests/test_moe_fused_wide_k6k8_cpu.py
++++ b/tests/test_moe_fused_wide_k6k8_cpu.py
+@@ -16,10 +16,10 @@ def _module_tree():
+     return ast.parse((ROOT / "exllamav3/modules/moe_fused.py").read_text())
+ 
+ 
+-def _shapes_constant():
++def _shapes_constant(name="K6S8_WIDE_SHAPES"):
+     """The K6S8_WIDE_SHAPES assignment of moe_fused.py, evaluated without importing torch."""
+     node = next(n for n in _module_tree().body
+-                if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == "K6S8_WIDE_SHAPES" for t in n.targets))
++                if isinstance(n, ast.Assign) and any(getattr(t, "id", "") == name for t in n.targets))
+     return ast.literal_eval(node.value)
+ 
+ 
+@@ -31,7 +31,7 @@ def policy():
+     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "FusedMoEHalf")
+     fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_wide_ok")
+     state = {"variant": 0x160000, "timing": 0}
+-    ns = {"os": os, "MF9": state, "torch": NS(ops=NS(mf9=NS(half=True))), "K6S8_WIDE_SHAPES": K6S8_WIDE_SHAPES}
++    ns = {"os": os, "MF9": state, "torch": NS(ops=NS(mf9=NS(half=True))), "K6S8_WIDE_SHAPES": K6S8_WIDE_SHAPES, "QWEN4_WIDE_SHAPES": _shapes_constant("QWEN4_WIDE_SHAPES")}
+     exec(compile(ast.Module(body=[fn], type_ignores=[]), "wide-policy", "exec"), ns)
+     return ns["_wide_ok"], state
+ 
+@@ -90,3 +90,44 @@ def test_existing_low_bit_path_needs_no_new_setting(monkeypatch):
+     fn, _ = policy()
+     monkeypatch.delenv("EXL3_MOE_R8_K6S8", raising=False)
+     assert fn(NS(native=True, RB=4, SB=5, shape=()))
++
++
++@pytest.mark.parametrize("shape", _shapes_constant("QWEN4_WIDE_SHAPES"))
++def test_qwen4_wide_requires_native_served_variant(shape):
++    fn, state = policy()
++    obj = NS(native=True, RB=4, SB=8, shape=shape)
++    assert fn(obj)
++    state["variant"] = 0x161000
++    assert fn(obj)
++    for variant in (0, 0x60000):
++        state["variant"] = variant
++        assert not fn(obj)
++    state.update(variant=0x160000, timing=1)
++    assert not fn(obj)
++    state["timing"] = 0
++    obj.native = False
++    assert not fn(obj)
++    obj.native = True
++    obj.shape = (1024, 4, 256, 256, 8, 512, 4, 8)
++    assert not fn(obj)
++
++
++def test_k4k8_rejects_mixed_projection_formats():
++    tree = _module_tree()
++    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef)
++             and n.name in ("_first_k", "_k4s8_support_reason")]
++    ns = {}
++    exec(compile(ast.Module(body=funcs, type_ignores=[]), "k4k8-policy", "exec"), ns)
++    def unit(bits):
++        def projection():
++            return NS(inner=NS(K=bits, mul1=True, mcg=False))
++        return NS(gates=[projection(), projection()], ups=[projection(), projection()], downs=[projection(), projection()])
++    mlp = unit(4)
++    mlp.shared_experts = unit(8)
++    fn = ns["_k4s8_support_reason"]
++    assert fn(mlp) is None
++    mlp.downs[-1].inner.K = 5
++    assert fn(mlp) is not None
++    mlp.downs[-1].inner.K = 4
++    mlp.shared_experts.ups[-1].inner.mcg = True
++    assert fn(mlp) is not None

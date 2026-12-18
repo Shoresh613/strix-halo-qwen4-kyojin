@@ -1,0 +1,177 @@
+diff --git a/exllamav3/modules/gr_fn/gr_mix.hip b/exllamav3/modules/gr_fn/gr_mix.hip
+index 4091633..efcb771 100644
+--- a/exllamav3/modules/gr_fn/gr_mix.hip
++++ b/exllamav3/modules/gr_fn/gr_mix.hip
+@@ -14,11 +14,16 @@ typedef uint32_t v4u __attribute__((ext_vector_type(4)));   // native vector (th
+ typedef _Float16 v16h __attribute__((ext_vector_type(16)));
+ typedef float v8f __attribute__((ext_vector_type(8)));
+ 
+-#define K1 10240      // H * D
++// (DD, RANK) = (2560, 320) Qwen3.8 Flash-Next (default) or (2048, 256) Qwen4-35B-A3B; DD % 32, RANK % 64 and K1 % (2 * KST) must be 0
++#ifndef DD
+ #define DD 2560
++#endif
+ #define HS 4
++#define K1 (HS * DD)  // H * D
++#ifndef RANK
+ #define RANK 320
+-#define NTOT 324      // proj rows = RANK + HS
++#endif
++#define NTOT (RANK + HS)   // proj rows
+ #ifndef BM1
+ #define BM1 32        // WG tile rows
+ #endif
+diff --git a/exllamav3/modules/gr_fn/gr_mix_hip.py b/exllamav3/modules/gr_fn/gr_mix_hip.py
+index 79244e2..66ee06c 100644
+--- a/exllamav3/modules/gr_fn/gr_mix_hip.py
++++ b/exllamav3/modules/gr_fn/gr_mix_hip.py
+@@ -8,7 +8,20 @@ from exllamav3.util.hip_lib import load_hip_runtime
+ 
+ _SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "gr_mix.hip")
+ _state = {}
+-H, DD, RANK, NTOT, K1 = 4, 2560, 320, 324, 10240
++H = 4
++# (hidden size, rank) the kernels are built for, with the compile defines: Qwen3.8 Flash-Next (source defaults) and Qwen4-35B-A3B.
++# Checked against the fp32 torch chain and for writes past the outputs by tests/test_qwen4_prefill_kernels.py; add a shape only with that check.
++SHAPES = {(2560, 320): "", (2048, 256): "DD=2048 RANK=256"}
++
++def shape_ok(proj_shape, up_shape):
++    """proj (rank + 4, 4 * hidden) and up (4 * hidden, rank) of a supported site."""
++    k1, rank = up_shape
++    return k1 % H == 0 and (k1 // H, rank) in SHAPES and tuple(proj_shape) == (rank + H, k1)
++
++def _site(up_or_proj_k1, rank, defs):
++    base = SHAPES.get((up_or_proj_k1 // H, rank))
++    assert base is not None, f"gr_mix_hip: unsupported shape hidden {up_or_proj_k1 // H} rank {rank}"
++    return (base + " " + defs).strip()
+ 
+ def _hipcc():
+     return hip_compiler.hipcc()
+@@ -68,8 +81,10 @@ def _tile(defs, name):
+     return int(re.search(r"#ifndef " + name + r"\n#define " + name + r"\s+(\d+)", open(_SRC).read()).group(1))
+ 
+ def gr_g1(normed, proj, t, post, defs=""):
+-    """normed (R, 10240) fp16, proj (324, 10240) fp16 contiguous; t (R, 320) fp16, post (R, 4) fp32 outputs."""
++    """normed (R, 4 * hidden) fp16, proj (rank + 4, 4 * hidden) fp16 contiguous; t (R, rank) fp16, post (R, 4) fp32 outputs."""
+     R = normed.shape[0]
++    NTOT, K1 = proj.shape
++    RANK = NTOT - H
+     assert normed.dtype == proj.dtype == t.dtype == torch.half and post.dtype == torch.float and R >= 1
+     assert normed.shape[1] == K1 and proj.shape == (NTOT, K1) and t.shape == (R, RANK) and post.shape == (R, H)
+     for x in (proj, t, post): assert x.is_contiguous()
+@@ -81,19 +96,23 @@ def gr_g1(normed, proj, t, post, defs=""):
+     # the best below that). EXL3_GR_G1_BM64=0 goes back; an explicit defs string always wins
+     if not defs and R >= 3072 and os.environ.get("EXL3_GR_G1_BM64", "1") != "0": defs = "BM1=64"
+     bn1, bm1 = _tile(defs, "BN1"), _tile(defs, "BM1")
+-    _launch(_load(defs, normed.device)["gr_g1"], ((NTOT + bn1 - 1) // bn1, (R + bm1 - 1) // bm1), 256, [normed, proj, t, post, R, xp])
++    _launch(_load(_site(K1, RANK, defs), normed.device)["gr_g1"], ((NTOT + bn1 - 1) // bn1, (R + bm1 - 1) // bm1), 256, [normed, proj, t, post, R, xp])
+ 
+ def gr_g2(t, up, normed, mixed, defs=""):
+-    """t (R, 320) fp16, up (10240, 320) fp16 contiguous, normed (R*4, 2560) fp16; mixed (R, 2560) fp16 output."""
++    """t (R, rank) fp16, up (4 * hidden, rank) fp16 contiguous, normed (R*4, hidden) fp16; mixed (R, hidden) fp16 output."""
+     R = t.shape[0]
++    K1, RANK = up.shape
++    DD = K1 // H
+     assert t.dtype == up.dtype == normed.dtype == mixed.dtype == torch.half and R >= 1
+     assert t.shape[1] == RANK and up.shape == (K1, RANK) and normed.shape == (R * H, DD) and mixed.shape == (R, DD)
+     for x in (t, up, normed, mixed): assert x.is_contiguous()
+-    _launch(_load(defs, t.device)["gr_g2"], (DD // 32, (R + 63) // 64), 256, [t, up, normed, mixed, R])
++    _launch(_load(_site(K1, RANK, defs), t.device)["gr_g2"], (DD // 32, (R + 63) // 64), 256, [t, up, normed, mixed, R])
+ 
+ def gr_g2s(t, up, normed, mixed, defs=""):
+     """LDS-staged G2 (same contract as gr_g2; normed may also be the (R, K1) token-pitched view gr_g1 reads, stride(0) >= K1)."""
+     R = t.shape[0]
++    K1, RANK = up.shape
++    DD = K1 // H
+     assert t.dtype == up.dtype == normed.dtype == mixed.dtype == torch.half and R >= 1
+     if normed.shape == (R, K1) and normed.stride(0) != K1:
+         ngp = normed.stride(0)
+@@ -108,4 +127,4 @@ def gr_g2s(t, up, normed, mixed, defs=""):
+     pitch = mixed.stride(0) if R > 1 else DD
+     assert mixed.stride(1) == 1 and pitch >= DD and pitch % 8 == 0 and mixed.storage_offset() % 8 == 0, "gr_g2s: mixed layout"
+     assert mixed.storage_offset() + (R - 1) * pitch + DD <= mixed.untyped_storage().nbytes() // 2, "gr_g2s: mixed outside its storage"
+-    _launch(_load(defs, t.device)["gr_g2s"], (DD // 32, (R + 127) // 128), 256, [t, up, normed, mixed, R, pitch, ngp])
++    _launch(_load(_site(K1, RANK, defs), t.device)["gr_g2s"], (DD // 32, (R + 127) // 128), 256, [t, up, normed, mixed, R, pitch, ngp])
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index 3f6f49e..6b9b70a 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -767,7 +767,7 @@ class GatedResidual(Module):
+             fuse = _GR_PF_FUSE and dev.type == "cuda" and torch.version.hip is not None
+             gr_hip_ok = (R > 32 and os.environ.get("EXL3_GR_HIP", "0") == "1" and fuse and self.use_combine and H == 4
+                          and _wmma_family(dev) == 2
+-                         and tuple(self.proj_h.shape) == (324, 10240) and tuple(self.up_h.shape) == (10240, 320)
++                         and _gr_hip() is not None and _gr_hip().shape_ok(self.proj_h.shape, self.up_h.shape)
+                          and self.proj_h.dtype == torch.half and self.up_h.dtype == torch.half
+                          and self.proj_h.is_contiguous() and self.up_h.is_contiguous())
+             # gr_g1 reads normed rows of H * Dh fp16 = 20480 B, a pitch the GEMM-style tile loads read at a fraction of
+diff --git a/tests/test_gr_mix_shapes.py b/tests/test_gr_mix_shapes.py
+new file mode 100644
+index 0000000..e8a0b46
+--- /dev/null
++++ b/tests/test_gr_mix_shapes.py
+@@ -0,0 +1,64 @@
++"""Gated-residual prefill mixer kernels (gfx1151) for Qwen3.8 Flash-Next and Qwen4-35B-A3B against the fp32 torch chain. Every output is written into
++the middle of a larger buffer whose borders must stay untouched."""
++import pytest
++import torch
++
++pytestmark = [pytest.mark.gpu, pytest.mark.ext]
++
++DEV = torch.device("cuda:0")
++MARK = 123.0
++
++
++def guarded(shape, dtype):
++    n = int(torch.tensor(shape).prod())
++    buf = torch.full((n + 8192,), MARK, dtype = dtype, device = DEV)
++    return buf, buf[4096 : 4096 + n].view(shape)
++
++
++def borders_ok(buf):
++    return bool((buf[:4096] == MARK).all() and (buf[-4096:] == MARK).all())
++
++@pytest.fixture(autouse = True)
++def _gfx1151_only():
++    from exllamav3.util.arch_list import device_arch
++    if not torch.version.hip or device_arch(DEV).split(":")[0] != "gfx1151":
++        pytest.skip("kernels are built for gfx1151")
++
++
++@pytest.mark.parametrize("hidden,rank", [(2048, 256), (2560, 320)])
++@pytest.mark.parametrize("rows", [33, 128, 1000, 3072, 4096])
++@pytest.mark.parametrize("padded", [False, True])
++def test_mixer(hidden, rank, rows, padded):
++    from exllamav3.modules.gr_fn import gr_mix_hip as m
++    torch.manual_seed(rows + hidden)
++    k1 = 4 * hidden
++    xp = k1 + 64 if padded else k1
++    mp = hidden + 64 if padded else hidden
++    normed = torch.randn(rows, xp, device = DEV).half()[:, :k1]
++    proj = (torch.randn(rank + 4, k1, device = DEV) * 0.03).half()
++    up = (torch.randn(k1, rank, device = DEV) * 0.2).half()
++    assert m.shape_ok(proj.shape, up.shape)
++    tb, t = guarded((rows, rank), torch.half)
++    pb, post = guarded((rows, 4), torch.float)
++    mb, mbuf = guarded((rows, mp), torch.half)
++    mbuf.fill_(MARK)
++    mixed = mbuf[:, :hidden]
++    m.gr_g1(normed, proj, t, post)
++    m.gr_g2s(t, up, normed, mixed)
++    assert borders_ok(tb) and borders_ok(pb) and borders_ok(mb)
++    assert bool((mbuf[:, hidden:] == MARK).all())
++    dm = normed.float() @ proj.float().T
++    t_ref = torch.nn.functional.silu(dm[:, :rank] / 4)
++    post_ref = 2 * torch.sigmoid(dm[:, rank:] / 4)
++    gate = torch.sigmoid(t.float() @ up.float().T).view(rows, 4, hidden)
++    mixed_ref = (gate * normed.float().reshape(rows, 4, hidden)).mean(1)
++    rel = lambda a, b: float((a.float() - b).norm() / b.norm())
++    errs = rel(t, t_ref), rel(post, post_ref), rel(mixed, mixed_ref)
++    print(hidden, rows, padded, ["%.1e" % e for e in errs])
++    assert max(errs) < 1.5e-3
++
++
++def test_unsupported_shapes_are_refused():
++    from exllamav3.modules.gr_fn import gr_mix_hip as m
++    assert not m.shape_ok((260, 10240), (10240, 256))
++    assert not m.shape_ok((324, 8192), (8192, 320))

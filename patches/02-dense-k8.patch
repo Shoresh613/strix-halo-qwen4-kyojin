@@ -1,0 +1,162 @@
+diff --git a/exllamav3/modules/mla_attn.py b/exllamav3/modules/mla_attn.py
+index 891c89f..4479c1a 100644
+--- a/exllamav3/modules/mla_attn.py
++++ b/exllamav3/modules/mla_attn.py
+@@ -125,7 +125,8 @@ def dec_proj_ok(lin) -> bool:
+         # LinearEXL3.dec_supported so gfx12 uses the RDNA fdot2 GEMV instead.
+         _hip_wmma_family(inner.trellis.device) == 2 and
+         getattr(lin, "quant_type", None) == "exl3" and (inner.mul1 or inner.mcg) and
+-        int(round(k2)) in _DEC_KB2 and k2 == int(round(k2)) and
++        # dense K8 (opt-in, EXL3_DENSE_K8): exactly the projections LinearEXL3.dec_supported accepted at load
++        (int(round(k2)) in _DEC_KB2 or (inner.K == 8 and getattr(inner, "dec_ok", False))) and k2 == int(round(k2)) and
+         inner.in_features % 512 == 0 and inner.out_features % 128 == 0 and
+         tuple(inner.trellis.shape[:2]) == (inner.in_features // 16, inner.out_features // 16) and
+         inner.suh is not None and inner.svh is not None and inner.bias is None and
+diff --git a/exllamav3/modules/quant/exl3.py b/exllamav3/modules/quant/exl3.py
+index a4e66c4..7bebfe1 100644
+--- a/exllamav3/modules/quant/exl3.py
++++ b/exllamav3/modules/quant/exl3.py
+@@ -250,8 +250,12 @@ _DEC_KB2_DENSE = _DEC_KB2 + (14,)
+ # q_proj (2560, 12288), o_proj / out_proj (6144, 2560). The shared-expert projections (2560, 640) / (640, 2560) are left out on
+ # purpose: this change keeps shared-expert and routed-MoE eligibility as it was. Add a shape only together with a real-weight
+ # run of tools/qwen/check_dense_k8.py.
++# The second group is every K8 attention matrix of Qwen4-35B-A3B (hidden 2048): k_proj / v_proj (2048, 512), index_qk_proj
++# (2048, 640), in_proj_z (2048, 4096), in_proj_qkv / q_proj (2048, 8192), out_proj / o_proj (4096, 2048). Its shared-expert
++# gate / up are (2048, 512) too, so dec_supported() excludes shared experts by key.
+ _DENSE_K8_SHAPES = {(2560, 512), (2560, 6144), (2560, 10240),
+-                    (2560, 12288), (6144, 2560)}
++                    (2560, 12288), (6144, 2560),
++                    (2048, 512), (2048, 640), (2048, 4096), (2048, 8192), (4096, 2048)}
+ # ROCm carries 9..32 rows per exl3_dec_gemv_r call: R * kbs * N partial sums of a wide dense projection (GDN qkvz at 28+ rows) outgrow 2M floats
+ DEC_SCRATCH_FLOATS = (8 << 20) if torch.version.hip else (2 << 20)
+ # arrival counters: the 8-row kernels fit 4096; a 32-row GEMV of a wide N (lm_head: 32 * ceil(N / 512)) needs up to ~16k
+@@ -312,7 +316,8 @@ def dec_supported(inner) -> bool:
+         inner.mul1 and not inner.mcg and (
+             int(round(inner.K * 2)) in _DEC_KB2_DENSE or
+             (inner.K == 8 and os.environ.get("EXL3_DENSE_K8") == "1" and
+-             (inner.in_features, inner.out_features) in _DENSE_K8_SHAPES)
++             (inner.in_features, inner.out_features) in _DENSE_K8_SHAPES and
++             ".shared_expert." not in getattr(inner, "key", ""))
+         ) and
+         inner.K * 2 == int(round(inner.K * 2)) and
+         inner.in_features % 512 == 0 and inner.out_features % 128 == 0 and
+diff --git a/tests/test_dense_k8_cpu.py b/tests/test_dense_k8_cpu.py
+index 4835991..0c6d0ca 100644
+--- a/tests/test_dense_k8_cpu.py
++++ b/tests/test_dense_k8_cpu.py
+@@ -100,6 +100,11 @@ class DenseK8Checks(unittest.TestCase):
+                     self.assertFalse(ns['dec_moe_supported'](inner(shape=shape)))
+                 for shape in [(640,2560),(2560,640),(512,512)]:
+                     self.assertFalse(ns['dec_supported'](inner(shape=shape)))
++                # Qwen4's shared-expert gate / up have the same shape as its k_proj / v_proj.
++                for key,ok in [('layers.0.self_attn.k_proj', flag == '1'),
++                               ('layers.0.mlp.shared_expert.gate_proj', False)]:
++                    x = inner(shape=(2048,512)); x.key = key
++                    self.assertEqual(ns['dec_supported'](x), ok)
+                 for k in [2,2.5,3,4,5,6,7]:
+                     self.assertTrue(ns['dec_supported'](inner(k=k)))
+                 for k in [7.5,8.5,9]:
+diff --git a/tools/qwen/DENSE_K8.md b/tools/qwen/DENSE_K8.md
+index 17b7ace..fc4722a 100644
+--- a/tools/qwen/DENSE_K8.md
++++ b/tools/qwen/DENSE_K8.md
+@@ -1,11 +1,13 @@
+ # Experimental dense K8 decode
+ 
+-Set EXL3_DENSE_K8=1 before model load to enable direct decode for five
++Set EXL3_DENSE_K8=1 before model load to enable direct decode for ten
+ Qwen attention projection shapes. Rebuild the extension before use.
+ The setting is disabled by default. The weight files do not change.
+ 
+ Supported input/output sizes are 2560/512, 2560/6144, 2560/10240,
+-2560/12288, and 6144/2560. Weights must use K8 and the mul1 codebook.
++2560/12288, and 6144/2560 (Qwen3.8 Flash-Next), and 2048/512, 2048/640,
++2048/4096, 2048/8192, and 4096/2048 (Qwen4-35B-A3B). Weights must use K8 and
++the mul1 codebook. Shared experts are excluded by key.
+ Routed MoE eligibility does not change.
+ 
+ The list is a Python-side choice, not a kernel limit: the C++ side accepts
+@@ -37,7 +39,21 @@ kernel time. It does not stop services or change model files.
+ A successful exit does not mean that outputs are bit-identical.
+ Review results.json before use.
+ 
+-## Measured on gfx1151 (this revision)
++## Measured on gfx1151: Qwen4-35B-A3B
++
++Real-weight check on the 4.17 bpw pack (K4 routed / K8 shared), ten projections, rows 1 to 8, 9, 16 and 32, two seeds,
++fp16 and fp32 output: 440 comparisons, none bit-identical, largest relative L2 error 5.99e-4. Kernel time
++against reconstruct plus half-precision GEMM at 1 / 4 / 8 rows, with `EXL3_GEMV_R_WIDE8` at the server's `1` and at `0`:
++
++| Shapes | `WIDE8=1` | `WIDE8=0` |
++| --- | --- | --- |
++| 2048/512, 2048/640 | 1.7-2.1x / 1.8-2.1x / 1.7-2.2x | 1.7-2.0x / 1.7-2.0x / 1.8-2.0x |
++| 2048/4096, 2048/8192, 4096/2048 | 4.1-5.1x / 4.7-6.4x / 1.6-1.9x | 3.7-4.9x / 4.5-6.6x / 2.9-4.4x |
++
++On the larger shapes the 8-row launch is faster as two 4-row blocks, so `EXL3_GEMV_R_WIDE8=0` is the better
++setting for this pack.
++
++## Measured on gfx1151: Qwen3.8 Flash-Next
+ 
+ Real-weight check on the 6.05 bpw K6 routed / K8 shared pack, ten projections
+ (k_proj, v_proj, q_proj, o_proj, in_proj_z, in_proj_qkv and out_proj, from
+diff --git a/tools/qwen/check_dense_k8.py b/tools/qwen/check_dense_k8.py
+index 8375644..472affb 100644
+--- a/tools/qwen/check_dense_k8.py
++++ b/tools/qwen/check_dense_k8.py
+@@ -51,7 +51,9 @@ for model in models:
+                     groups[shape].append(module)
+             elif args.match in module.key:
+                 groups.setdefault(shape, []).append(module)
+-assert groups and all(groups.values()), "Not all projection shapes were found"
++if args.bits == 8:   # the list covers several models: check the shapes this one has
++    groups = {shape: members for shape, members in groups.items() if members}
++assert groups and all(groups.values()), "No matching projection shapes were found"
+ selected = []
+ for shape in sorted(groups):
+     members = groups[shape]
+@@ -59,7 +61,7 @@ for shape in sorted(groups):
+ 
+ # Guard the direct kernel's scratch and counter buffers.
+ scratch = torch.full((q.DEC_SCRATCH_FLOATS+256,), 12345., device=dev)
+-counters = torch.full((4096+256,), 12345, dtype=torch.int32, device=dev)
++counters = torch.full((q.DEC_COUNTERS+256,), 12345, dtype=torch.int32, device=dev)
+ scratch[128:-128].zero_(); counters[128:-128].zero_()
+ q._dec_workspaces[str(dev)] = (scratch[128:-128], counters[128:-128])
+ def guards():
+@@ -96,14 +98,14 @@ for module in selected:
+         try:
+             for seed in (1234, 5678):
+                 gen = torch.Generator(device=dev).manual_seed(seed)
+-                base = torch.randn((9, inner.in_features), generator=gen, device=dev)
++                base = torch.randn((q.MAX_BSZN_GEMV_R + 1, inner.in_features), generator=gen, device=dev)
+                 if seed == 1234:
+                     base = base.half()
+                 else:
+                     base *= 8
+                     base[1:8:2] = base[0:8:2].clone()
+                 base = base.half()  # Both paths require FP16 input; output dtype varies.
+-                for rows in range(1, 9):
++                for rows in sorted({*range(1, 9), *(r for r in (9, 16, 32) if r <= q.MAX_BSZN_GEMV_R), q.MAX_BSZN_GEMV_R}):
+                     x = base[:rows].contiguous()
+                     saved = x.clone()
+                     for dtype in (torch.float16, torch.float32):
+@@ -124,14 +126,14 @@ for module in selected:
+                             "exact": torch.equal(got, ref),
+                             "max_abs": error.abs().max().item(),
+                             "rel_l2": (error.norm()/ref.double().norm().clamp_min(1e-30)).item()})
+-            # Larger batches must still use the existing path. For K8 that path is reconstruct + hgemm, so it matches the
++            # Batches above MAX_BSZN_GEMV_R (8, or 32 on ROCm) must still use the existing path. For K8 that path is reconstruct + hgemm, so it matches the
+             # reference bit for bit. For other K the existing path can be the HIP GEMV, so only the dispatch is checked.
+             before = sum(calls)
+-            ref9 = inner.forward(base, {"reconstruct": True}).clone()
+-            got9 = inner.forward(base, {"dflash_verify": True}).clone()
++            ref_big = inner.forward(base, {"reconstruct": True}).clone()
++            got_big = inner.forward(base, {"dflash_verify": True}).clone()
+             torch.cuda.synchronize()
+-            assert sum(calls) == before, "Nine-row fallback used the direct kernel"
+-            assert args.bits != 8 or torch.equal(ref9, got9), "Nine-row fallback changed"
++            assert sum(calls) == before, "Large-batch fallback used the direct kernel"
++            assert args.bits != 8 or torch.equal(ref_big, got_big), "Large-batch fallback changed"
+             guards()
+         finally:
+             ext.exl3_dec_gemv, ext.exl3_dec_gemv_r = originals

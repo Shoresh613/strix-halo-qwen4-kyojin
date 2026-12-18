@@ -1,0 +1,383 @@
+diff --git a/doc/upstream.md b/doc/upstream.md
+index e9448e8..6c6c84f 100644
+--- a/doc/upstream.md
++++ b/doc/upstream.md
+@@ -247,6 +247,7 @@ python examples/chat.py -h
+ | **Qwen 3.5**                                     | `Qwen3_5ForConditionalGeneration` | ✓ |  |
+ | **Qwen 3.5 MoE**                                 | `Qwen3_5MoeForConditionalGeneration` | ✓ |  |
+ | **Qwen 3.8-Flash-Next**                          | `Qwen4ExpForConditionalGeneration` | ✓ |  |
++| **Qwen 4 MoE**                                   | `Qwen4MoeForConditionalGeneration` | ✓ |  |
+ | **Seed-OSS**                                     | `SeedOssForCausalLM` |  |  |
+ | **SmolLM**                                       | `SmolLM3ForCausalLM` |  |  |
+ | **SolarOpen**                                    | `SolarOpenForCausalLM` |  |  |
+diff --git a/exllamav3/architecture/architectures.py b/exllamav3/architecture/architectures.py
+index efce2f3..23885d8 100644
+--- a/exllamav3/architecture/architectures.py
++++ b/exllamav3/architecture/architectures.py
+@@ -55,7 +55,7 @@ from .qwen2_5_vl import Qwen2_5VLModel
+ from .qwen3 import Qwen3Model
+ from .gguf_dense import GGUFDenseModel
+ from .qwen3_5 import Qwen3_5Model, Qwen3_5MoeModel, Qwen3_5VLModel, Qwen3_5VLMoeModel
+-from .qwen4_exp import Qwen4ExpModel
++from .qwen4_exp import Qwen4ExpModel, Qwen4MoeVLModel
+ from .qwen3_moe import Qwen3MoeModel
+ from .qwen3_next import Qwen3NextModel
+ from .qwen3_vl import Qwen3VLModel
+@@ -140,6 +140,7 @@ ARCHITECTURES = {
+         Qwen3VLModel,
+         Qwen3VLMoeModel,
+         Qwen4ExpModel,
++        Qwen4MoeVLModel,
+         SeedOssModel,
+         SmolLM3Model,
+         SolarOpenMoeModel,
+diff --git a/exllamav3/architecture/qwen3_vl.py b/exllamav3/architecture/qwen3_vl.py
+index 7bdefb4..fb1dfcf 100644
+--- a/exllamav3/architecture/qwen3_vl.py
++++ b/exllamav3/architecture/qwen3_vl.py
+@@ -112,6 +112,8 @@ def read_qwen3_vl_vision_config(config_dict: dict):
+         "qwen3_5_moe_vision",
+         "qwen4_exp",
+         "qwen4_exp_vision",
++        "qwen4_moe",
++        "qwen4_moe_vision",
+     ]
+     assert v.model_type in model_types, \
+         f"Expected vision_config->model_type to be one of {model_types}"
+diff --git a/exllamav3/architecture/qwen4_exp.py b/exllamav3/architecture/qwen4_exp.py
+index e46fbcf..935703a 100644
+--- a/exllamav3/architecture/qwen4_exp.py
++++ b/exllamav3/architecture/qwen4_exp.py
+@@ -300,6 +300,11 @@ def build_qwen4_block(
+     )
+ 
+ 
++class Qwen4MoeVLConfig(Qwen4ExpConfig):
++    """Qwen4 MoE release name; same architecture as Flash-Next (upstream EXL3)."""
++    arch_string = "Qwen4MoeForConditionalGeneration"
++
++
+ class Qwen4ExpModel(Model):
+     config_class = Qwen4ExpConfig
+ 
+@@ -405,3 +410,7 @@ class Qwen4ExpModel(Model):
+         p += f"<|im_start|>user\n{prompt}<|im_end|>\n"
+         p += f"<|im_start|>assistant\n"
+         return p
++
++
++class Qwen4MoeVLModel(Qwen4ExpModel):
++    config_class = Qwen4MoeVLConfig
+diff --git a/exllamav3/exllamav3_ext/ngram.cu b/exllamav3/exllamav3_ext/ngram.cu
+index 13de04d..968a2e3 100644
+--- a/exllamav3/exllamav3_ext/ngram.cu
++++ b/exllamav3/exllamav3_ext/ngram.cu
+@@ -38,7 +38,6 @@ memory-bound GPU kernel after one non-blocking H2D copy.
+ 
+ */
+ 
+-#define ROW_DIM 160
+ #define MUL1 0x83DCD12Du
+ 
+ int64_t ngram_hash_cpu
+@@ -310,6 +309,7 @@ void ngram_gather_cpu
+ 
+ #endif  // ^ Linux (pread); the Windows version (overlapped ReadFile) is in ngram_gather_win.cpp
+ 
++template<int ROW_DIM>
+ __global__ __launch_bounds__(ROW_DIM)
+ void ngram_dequant_kernel
+ (
+@@ -374,20 +374,37 @@ void ngram_dequant
+                 out.is_contiguous(), "ngram_dequant: contiguous inputs required");
+     int64_t U = packed.size(0);
+     int words = (int) packed.size(1);
++    const int ROW_DIM = (int) out.size(1);
++    TORCH_CHECK(ROW_DIM == 128 || ROW_DIM == 160, "ngram_dequant: expected 128 or 160 dimensions");
+     TORCH_CHECK(1 <= K && K <= 8 && words == 1 + ROW_DIM * (int) K / 16, "ngram_dequant: bad K/words");
+     TORCH_CHECK(out.size(0) >= U && out.size(1) == ROW_DIM && heads.numel() >= U,
+                 "ngram_dequant: shapes");
+     TORCH_CHECK(bias.size(1) == ROW_DIM, "ngram_dequant: bias shape");
+     if (!U) return;
+ 
+-    ngram_dequant_kernel<<<(unsigned int) U, ROW_DIM, words * sizeof(uint16_t), stream>>>
+-    (
+-        (const int16_t*) packed.data_ptr(),
+-        (const int32_t*) heads.data_ptr(),
+-        (const half*) bias.data_ptr(),
+-        (half*) out.data_ptr(),
+-        (int) K,
+-        words
+-    );
++    if (ROW_DIM == 128)
++    {
++        ngram_dequant_kernel<128><<<(unsigned int) U, ROW_DIM, words * sizeof(uint16_t), stream>>>
++        (
++            (const int16_t*) packed.data_ptr(),
++            (const int32_t*) heads.data_ptr(),
++            (const half*) bias.data_ptr(),
++            (half*) out.data_ptr(),
++            (int) K,
++            words
++        );
++    }
++    else if (ROW_DIM == 160)
++    {
++        ngram_dequant_kernel<160><<<(unsigned int) U, ROW_DIM, words * sizeof(uint16_t), stream>>>
++        (
++            (const int16_t*) packed.data_ptr(),
++            (const int32_t*) heads.data_ptr(),
++            (const half*) bias.data_ptr(),
++            (half*) out.data_ptr(),
++            (int) K,
++            words
++        );
++    }
+     cuda_check(cudaPeekAtLastError());
+ }
+diff --git a/exllamav3/modules/ngram_embedding.py b/exllamav3/modules/ngram_embedding.py
+index e5601d8..2aab8f7 100644
+--- a/exllamav3/modules/ngram_embedding.py
++++ b/exllamav3/modules/ngram_embedding.py
+@@ -7,7 +7,7 @@ from ..model.config import Config
+ from ..loader.safetensors import DiskTensorHandle
+ from ..ext import exllamav3_ext as ext
+ from . import Module
+-from .quant.exl3_lib.ngram_codec import ROW_DIM, mul1_codebook, dequant_rows, words_per_row
++from .quant.exl3_lib.ngram_codec import mul1_codebook, dequant_rows, words_per_row
+ 
+ 
+ _MADV_POPULATE_READ = 22
+@@ -144,7 +144,7 @@ class NGramEmbedding(Module):
+         self.num_heads = (ngram_size - 1) * heads_per_ngram
+         self.ple_embed_dim = ple_embed_dim
+         self.head_dim = ple_embed_dim // self.num_heads
+-        assert self.head_dim == ROW_DIM, f"expected {ROW_DIM}-D embedding rows, got {self.head_dim}"
++        assert ple_embed_dim % self.num_heads == 0 and self.head_dim in (128, 160), f"unsupported embedding row dimension {self.head_dim}"
+         self.eos_token_id = eos_token_id
+         # None: defer to config.infer_params.ngram_stream_from_disk at load time (the load-time
+         # option; also EXL3_NGRAM_STREAM). An explicit bool here overrides it
+@@ -213,7 +213,7 @@ class NGramEmbedding(Module):
+         if gname is None or gname not in g.infos:
+             return False
+         ty, dims, off = g.infos[gname]
+-        assert ty == 20 and dims[0] == ROW_DIM, f"{gname}: expected IQ4_NL rows of {ROW_DIM}, got type {ty} dims {dims}"
++        assert ty == 20 and dims[0] == self.head_dim, f"{gname}: expected IQ4_NL rows of {self.head_dim}, got type {ty} dims {dims}"
+         arch = g.meta["general.architecture"]
+         meta = lambda k: torch.tensor([int(v) for v in g.meta[f"{arch}.ple.{k}"]], dtype = torch.int64)
+         self.head_offsets = meta("head_offsets").contiguous()
+@@ -224,20 +224,20 @@ class NGramEmbedding(Module):
+         self.rows_per_shard = self.num_rows
+         fi, o = off >> 48, off & ((1 << 48) - 1)
+         self.handles = [DiskTensorHandle(key = self.key, filename = g.paths[fi], abs_offset = g.bases[fi] + o,
+-                                         shape = [self.num_rows, (ROW_DIM // 32) * 18], dtype = torch.uint8)]
++                                         shape = [self.num_rows, (self.head_dim // 32) * 18], dtype = torch.uint8)]
+         self.tables = None
+         self.mode = "iq4nl_disk"
+         self._row_dtype = torch.uint8
+-        print(f"[ngram] GGUF table {gname}: {self.num_rows} IQ4_NL rows of {ROW_DIM}, gathered from disk", flush = True)
++        print(f"[ngram] GGUF table {gname}: {self.num_rows} IQ4_NL rows of {self.head_dim}, gathered from disk", flush = True)
+         return True
+ 
+     def _row_spec(self):
+         """(words per staged row, staged dtype) for the current mode."""
+         if self.mode.startswith("trellis"):
+-            return words_per_row(self.K), torch.int16
++            return words_per_row(self.K, self.head_dim), torch.int16
+         if self.mode == "iq4nl_disk":
+-            return (ROW_DIM // 32) * 18, torch.uint8
+-        return ROW_DIM, self._row_dtype
++            return (self.head_dim // 32) * 18, torch.uint8
++        return self.head_dim, self._row_dtype
+ 
+     def load(self, device: torch.device, **kwargs):
+         self.device = device
+@@ -271,8 +271,8 @@ class NGramEmbedding(Module):
+             # quantized table
+             shapes = shard_shapes(trellis_keys)
+             words = shapes[0][1]
+-            self.K = (words - 1) * 16 // ROW_DIM
+-            assert words == words_per_row(self.K)
++            self.K = (words - 1) * 16 // self.head_dim
++            assert words == words_per_row(self.K, self.head_dim)
+             assert all(s[1] == words for s in shapes)
+             self._load_aux({
+                 "offsets": f"{self.key}.head_offsets",
+@@ -297,7 +297,7 @@ class NGramEmbedding(Module):
+                 "multipliers": f"{parent}.layer_multipliers",
+             })
+             shapes = shard_shapes(keys)
+-            assert all(s[1] == ROW_DIM for s in shapes)
++            assert all(s[1] == self.head_dim for s in shapes)
+ 
+         quantized = trellis_keys != []
+         stream_from_disk = self.stream_from_disk
+@@ -306,7 +306,7 @@ class NGramEmbedding(Module):
+             stream_from_disk = infer_params.ngram_stream_from_disk if infer_params is not None else None
+         from ..util.memory import host_memory_available
+         avail = host_memory_available()
+-        tbl = self.num_rows * (words_per_row(self.K) * 2 if quantized else ROW_DIM * 2)
++        tbl = self.num_rows * (words_per_row(self.K, self.head_dim) * 2 if quantized else self.head_dim * 2)
+         stream_from_disk, why = decide_ngram_stream(stream_from_disk, tbl, avail)
+         print(f"[ngram] placement: {'disk' if stream_from_disk else 'ram'} ({why}); table {tbl / 2**30:.1f} GiB, "
+               f"host MemAvailable {'?' if avail is None else f'{avail / 2**30:.1f}'} GiB", flush=True)
+@@ -406,7 +406,7 @@ class NGramEmbedding(Module):
+ 
+     @override
+     def weights_numel(self):
+-        return self.num_rows * ROW_DIM
++        return self.num_rows * self.head_dim
+ 
+     def _fetch_packed(self, uids_cpu: torch.Tensor) -> torch.Tensor:
+         """Gather rows of the backing store (packed int16 or raw fp16/bf16) to CPU, routing
+@@ -493,7 +493,7 @@ class NGramEmbedding(Module):
+         uids, inverse = torch.unique(flat, return_inverse = True)
+         rows = self.fetch_rows(uids, out_dtype or self.out_dtype or torch.half)
+         out = rows[inverse.to(self.device)]
+-        return out.view(bsz, seq_len, H * ROW_DIM)
++        return out.view(bsz, seq_len, H * self.head_dim)
+ 
+     def forward_reference(self, x: torch.Tensor, params: dict,
+                           out_dtype: torch.dtype | None = None) -> torch.Tensor:
+@@ -703,7 +703,7 @@ class NGramEmbedding(Module):
+         inv_d = pin.inverse[:n].to(dev, non_blocking = True)
+         if trellis:
+             heads_d = pin.heads[:U].to(dev, non_blocking = True)
+-            rows = torch.empty((U, ROW_DIM), dtype = torch.half, device = dev)
++            rows = torch.empty((U, self.head_dim), dtype = torch.half, device = dev)
+             ext.ngram_dequant(packed_d, self.K, heads_d, self.head_bias, rows)
+         elif self.mode == "iq4nl_disk":
+             from ..foreign_quant.gap_formats import dequant as _gap_dequant
+@@ -714,6 +714,6 @@ class NGramEmbedding(Module):
+             pin.event = torch.cuda.Event()
+             pin.event.record(torch.cuda.current_stream(rows.device))
+         pin.held = False
+-        out = rows.index_select(0, inv_d).view(bsz, out_len, H * ROW_DIM)
++        out = rows.index_select(0, inv_d).view(bsz, out_len, H * self.head_dim)
+         dt = out_dtype or self.out_dtype or torch.half
+         return out.to(dt)
+diff --git a/exllamav3/modules/quant/exl3_lib/ngram_codec.py b/exllamav3/modules/quant/exl3_lib/ngram_codec.py
+index bff3dc7..3345305 100644
+--- a/exllamav3/modules/quant/exl3_lib/ngram_codec.py
++++ b/exllamav3/modules/quant/exl3_lib/ngram_codec.py
+@@ -2,7 +2,7 @@
+ Codec for trellis-quantized n-gram embedding tables (the exl3_ngram_trellis format produced by
+ util/convert_ngram.py).
+ 
+-Each 160-D embedding row is a tail-biting trellis ring over the mul1 codebook plus a per-row fp16
++Each embedding row (160 values in Qwen3.8 Flash-Next, 128 in Qwen4-35B-A3B; 160 below) is a tail-biting trellis ring over the mul1 codebook plus a per-row fp16
+ scale and a per-hash-head bias vector. A packed row is (1 + 10*K) little-endian uint16 words
+ (stored as int16): word 0 holds the fp16 row scale's bit pattern, the remaining words hold the
+ 160*K-bit ring bitstream where stream bits [i*K, (i+1)*K) are the low K bits of position i's
+@@ -22,8 +22,8 @@ ROW_DIM = 160
+ MUL1 = 0x83DCD12D
+ 
+ 
+-def words_per_row(K: int) -> int:
+-    return 1 + ROW_DIM * K // 16
++def words_per_row(K: int, dim: int = ROW_DIM) -> int:
++    return 1 + dim * K // 16
+ 
+ 
+ def mul1_codebook(device) -> torch.Tensor:
+@@ -39,15 +39,15 @@ def mul1_codebook(device) -> torch.Tensor:
+ 
+ def pack_rows(states: torch.Tensor, scales_f16: torch.Tensor, K: int) -> torch.Tensor:
+     """
+-    states: (N, 160) int16/int32/int64 trellis states from quantize_tiles
++    states: (N, dim) int16/int32/int64 trellis states from quantize_tiles
+     scales_f16: (N,) float16 row scales
+-    Returns (N, 1 + 10*K) int16 packed rows.
++    Returns (N, 1 + dim*K/16) int16 packed rows.
+     """
+-    N = states.shape[0]
++    N, dim = states.shape
+     dev = states.device
+-    new_bits = states.to(torch.int64) & ((1 << K) - 1)                             # (N, 160)
+-    bits = (new_bits.unsqueeze(-1) >> torch.arange(K, device = dev)) & 1           # (N, 160, K)
+-    bits = bits.reshape(N, ROW_DIM * K // 16, 16)
++    new_bits = states.to(torch.int64) & ((1 << K) - 1)                             # (N, dim)
++    bits = (new_bits.unsqueeze(-1) >> torch.arange(K, device = dev)) & 1           # (N, dim, K)
++    bits = bits.reshape(N, dim * K // 16, 16)
+     words = (bits << torch.arange(16, device = dev)).sum(dim = -1)                 # (N, 10*K)
+     words = (words & 0xFFFF).to(torch.uint16).view(torch.int16)
+     scale_words = scales_f16.to(torch.float16).view(torch.int16).unsqueeze(1)
+@@ -55,15 +55,16 @@ def pack_rows(states: torch.Tensor, scales_f16: torch.Tensor, K: int) -> torch.T
+ 
+ 
+ def unpack_rows(packed: torch.Tensor, K: int) -> tuple[torch.Tensor, torch.Tensor]:
+-    """Inverse of pack_rows: returns (states (N, 160) int64, scales (N,) float16)."""
++    """Inverse of pack_rows: returns (states (N, dim) int64, scales (N,) float16)."""
+     dev = packed.device
++    dim = (packed.shape[1] - 1) * 16 // K
+     scales = packed[:, 0].contiguous().view(torch.float16)
+     words = packed[:, 1:].view(torch.uint16).to(torch.int64)                       # (N, 10*K)
+-    stream = ((words.unsqueeze(-1) >> torch.arange(16, device = dev)) & 1).reshape(packed.shape[0], ROW_DIM * K)
+-    # state_i bit m lives at stream bit ((i - m // K) mod 160) * K + m % K
+-    i = torch.arange(ROW_DIM, device = dev).unsqueeze(1)
++    stream = ((words.unsqueeze(-1) >> torch.arange(16, device = dev)) & 1).reshape(packed.shape[0], dim * K)
++    # state_i bit m lives at stream bit ((i - m // K) mod dim) * K + m % K
++    i = torch.arange(dim, device = dev).unsqueeze(1)
+     m = torch.arange(16, device = dev).unsqueeze(0)
+-    src = ((i - m // K) % ROW_DIM) * K + m % K                                     # (160, 16)
++    src = ((i - m // K) % dim) * K + m % K                                         # (dim, 16)
+     states = (stream[:, src] << m).sum(dim = -1)                                   # (N, 160)
+     return states, scales
+ 
+diff --git a/tests/test_ngram_row_width.py b/tests/test_ngram_row_width.py
+new file mode 100644
+index 0000000..01250e4
+--- /dev/null
++++ b/tests/test_ngram_row_width.py
+@@ -0,0 +1,51 @@
++"""N-gram table rows of 160 (Qwen3.8 Flash-Next) and 128 (Qwen4-35B-A3B) values: codec round trip on the CPU, native dequant on the GPU."""
++import importlib.util
++from pathlib import Path
++
++import pytest
++import torch
++
++SRC = Path(__file__).resolve().parents[1] / "exllamav3/modules/quant/exl3_lib/ngram_codec.py"
++spec = importlib.util.spec_from_file_location("ngram_codec_under_test", SRC)
++codec = importlib.util.module_from_spec(spec)
++spec.loader.exec_module(codec)
++
++
++def _rows(dim, K, n = 37):
++    """Random tail-biting streams: state i holds the new bits of elements i, i - 1, ... (mod dim), K bits each."""
++    gen = torch.Generator().manual_seed(dim + K)
++    new = torch.randint(0, 1 << K, (n, dim), generator = gen)
++    states = torch.zeros((n, dim), dtype = torch.int64)
++    for m in range(16):
++        states |= ((new.roll(m // K, dims = 1) >> (m % K)) & 1) << m
++    scales = (torch.rand(n, generator = gen) + 0.1).half()
++    return states, scales
++
++
++@pytest.mark.parametrize("dim", [128, 160])
++@pytest.mark.parametrize("K", range(1, 9))
++def test_round_trip(dim, K):
++    states, scales = _rows(dim, K)
++    packed = codec.pack_rows(states, scales, K)
++    assert packed.shape == (states.shape[0], codec.words_per_row(K, dim))
++    got, got_scales = codec.unpack_rows(packed, K)
++    assert torch.equal(got, states) and torch.equal(got_scales, scales)
++
++
++@pytest.mark.gpu
++@pytest.mark.ext
++@pytest.mark.parametrize("dim", [128, 160])
++@pytest.mark.parametrize("K", range(1, 9))
++def test_native_dequant(dim, K):
++    from exllamav3.ext import exllamav3_ext as ext
++    states, scales = _rows(dim, K)
++    n = states.shape[0]
++    packed = codec.pack_rows(states, scales, K).cuda()
++    heads = (torch.arange(n, dtype = torch.int32) % 8).cuda()
++    bias = torch.randn(8, dim, generator = torch.Generator().manual_seed(1)).half().cuda()
++    buf = torch.full((n + 2, dim), 123.0, dtype = torch.half, device = "cuda")
++    ext.ngram_dequant(packed, K, heads, bias, buf[1:-1])
++    values = codec.mul1_codebook("cuda")[states.cuda()].float() * scales.cuda().float()[:, None]
++    ref = (values + bias[heads.long()].float()).half()
++    assert torch.equal(buf[1:-1], ref)
++    assert bool((buf[0] == 123).all() and (buf[-1] == 123).all())

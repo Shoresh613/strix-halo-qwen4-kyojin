@@ -1,0 +1,366 @@
+diff --git a/exllamav3/modules/attention_fn/qdeq_triton.py b/exllamav3/modules/attention_fn/qdeq_triton.py
+index 49d7532..b022057 100644
+--- a/exllamav3/modules/attention_fn/qdeq_triton.py
++++ b/exllamav3/modules/attention_fn/qdeq_triton.py
+@@ -122,8 +122,8 @@ def _h32_f32(dev):
+ 
+ def qsa_prefill_q8(q_rows, qk, sk, qv, sv, indices, sm_scale, block_table, n_used, page_size = 256):
+     """Sparse prefill attention over an 8-bit paged cache through the fp16 HIP kernel (same call shape as qsa_prefill_hip).
+-    q_rows (R, 24, 256) fp16, block_table (>= n_used,) int32 logical page -> cache page. Returns (R, 24, 256) fp16."""
+-    from .qsa_prefill_hip import qsa_prefill_hip
++    q_rows (R, 24 or 16, 256) fp16, block_table (>= n_used,) int32 logical page -> cache page. Returns the shape of q_rows, fp16."""
++    from .qsa_prefill_hip import qsa_prefill_hip, qsa_prefill_wmma
+     dev = q_rows.device
+     st = _STAGE.get(dev)
+     if st is None or st["k"].shape[0] < n_used * page_size:
+@@ -133,6 +133,10 @@ def qsa_prefill_q8(q_rows, qk, sk, qv, sv, indices, sm_scale, block_table, n_use
+             v = torch.empty((cap, 2, 256), dtype = torch.half, device = dev),
+             ids = torch.arange(cap // page_size, dtype = torch.int32, device = dev),
+             h = _h32_f32(dev))
++    if q_rows.shape[1] != 24:
++        # 16 query heads (Qwen4-35B-A3B): only the union WMMA kernel is built for this shape; it reads true fp16 K/V
++        dequant8_full(qk, sk, qv, sv, block_table[:n_used].int().contiguous(), st["k"], st["v"])
++        return qsa_prefill_wmma(q_rows, st["k"][: n_used * page_size], st["v"][: n_used * page_size], indices, sm_scale, st["ids"][:n_used], page_size)
+     if os.environ.get("EXL3_QSA_Q8_STAGE", "full") == "full":
+         # true fp16 K/V (un-rotation inside the staging kernel), unrotated q, no output rotation
+         dequant8_full(qk, sk, qv, sv, block_table[:n_used].int().contiguous(), st["k"], st["v"])
+diff --git a/exllamav3/modules/attention_fn/qsa_prefill_hip.py b/exllamav3/modules/attention_fn/qsa_prefill_hip.py
+index 210a67d..112d115 100644
+--- a/exllamav3/modules/attention_fn/qsa_prefill_hip.py
++++ b/exllamav3/modules/attention_fn/qsa_prefill_hip.py
+@@ -89,6 +89,8 @@ def qsa_prefill_hip(q, k, v, indices, sm_scale, block_table, page_size, out = No
+ _WMMA_SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "qsa_prefill_wmma.hip")
+ 
+ _WMMA_ARCH = {}
++# query heads (2 kv heads of 256) -> compile defines: Qwen3.8 Flash-Next (source defaults) and Qwen4-35B-A3B
++WMMA_HEADS = {24: "", 16: "GRP=8"}
+ 
+ 
+ def wmma_enabled(device = None) -> bool:
+@@ -128,9 +130,10 @@ def _load_wmma(device = None, defs = ""):
+     return fn
+ 
+ def qsa_prefill_wmma(q, k, v, indices, sm_scale, block_table, page_size, out = None, defs = ""):
+-    """Same contract as qsa_prefill_hip (1-D block table, fp16, Qwen shape) through the 4-row union kernel."""
++    """Same contract as qsa_prefill_hip (1-D block table, fp16, 24 or 16 query heads) through the 4-row union kernel."""
+     R, H, hd = q.shape
+-    assert (H, hd, k.shape[1], page_size, indices.shape[1]) == (24, 256, 2, 256, 2080), "qsa_prefill_wmma: Qwen shape only"
++    assert H in WMMA_HEADS and (hd, k.shape[1], page_size, indices.shape[1]) == (256, 2, 256, 2080), "qsa_prefill_wmma: Qwen shapes only"
++    defs = (WMMA_HEADS[H] + " " + defs).strip()
+     assert q.dtype == k.dtype == v.dtype == torch.half and q.stride(2) == 1 and q.stride(1) == hd
+     assert k.stride(1) == hd and k.stride(2) == 1 and k.stride() == v.stride() and indices.is_contiguous() and indices.dtype == torch.int32
+     assert indices.shape[0] == R and R >= 1
+diff --git a/exllamav3/modules/attention_fn/qsa_prefill_wmma.hip b/exllamav3/modules/attention_fn/qsa_prefill_wmma.hip
+index e5c7e14..8e83012 100644
+--- a/exllamav3/modules/attention_fn/qsa_prefill_wmma.hip
++++ b/exllamav3/modules/attention_fn/qsa_prefill_wmma.hip
+@@ -4,7 +4,8 @@
+ // tile is gathered from global memory once for all rows), prefetches the next K tile / this V tile in registers behind the matrix work, and
+ // stages V transposed in LDS. Own code: the union is built in LDS (bitonic sort + dedupe) from the per-row index lists, rows keep their own
+ // selection through a per-(block, row) validity mask, softmax is online per (row, head) column in fp32.
+-// Block = 4 rows x 12 heads = 48 columns = 3 WMMA column tiles. Selection lists are 520 groups of 4 consecutive tokens (one 4-token block each).
++// Block = 4 rows x GRP heads = NCOL columns = NCT WMMA column tiles: 12 heads -> 48 / 3 (Qwen3.8 Flash-Next), 8 heads -> 32 / 2 (Qwen4-35B-A3B, -DGRP=8).
++// Selection lists are 520 groups of 4 consecutive tokens (one 4-token block each).
+ // Fragment layout (gfx1151): A: lane l, elem r -> A[l & 15][r]; B: lane l, elem r -> B[r][l & 15]; C: lane l, reg r -> C[2r + (l >> 4)][l & 15]
+ // MEMORY SAFETY: global addresses are clamped (TOKC, PGC, row clamp); stores are guarded by the row bound.
+ #include <hip/hip_runtime.h>
+@@ -16,13 +17,20 @@ typedef float v8f __attribute__((ext_vector_type(8)));
+ typedef uint32_t v4u __attribute__((ext_vector_type(4)));
+ 
+ #define HD 256
+-#define GRP 12
++#ifndef GRP
++#define GRP 12                 // q heads per kv head: 12 or 8
++#endif
+ #define NKV 2
+ #define PAGE 256
+ #define KPAD 2080
+ #define NGRP (KPAD / 4)        // 520 groups of 4 tokens per row
+ #define NR 4                   // rows per block
+-#define NCOL 48
++#define NCOL (NR * GRP)
++#define NCT (NCOL / 16)        // column tiles; 2 * NCT waves score, NCT waves run the softmax
++#define HCOL (NCOL / 2)        // columns per epilogue half
++#if GRP != 12 && GRP != 8
++#error "qsa_prefill_wmma: GRP must be 12 or 8"
++#endif
+ #define LDQ 264                // q / K / out pitch (halves)
+ #define LDT 24                 // V^T and P pitch (halves): 16 keys + pad
+ #define SORTN 4096
+@@ -139,18 +147,18 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+     // ---- q B fragments of this wave (column tile ct, half dh of the head dim) straight from global ----
+     v16h qf[8];
+     {
+-        const int ctq = w % 3, dhq = w / 3, colq = 16 * ctq + n, rhoq = colq / GRP, hq = colq - rhoq * GRP;
++        const int ctq = w % NCT, dhq = w / NCT, colq = 16 * ctq + n, rhoq = colq / GRP, hq = colq - rhoq * GRP;
+         const int rowq = min(row0 + rhoq, R - 1);
+ #pragma unroll
+-        for (int ks = 0; ks < 8; ++ks) qf[ks] = (w < 6) ? ld16h(q + IX_Q(rowq, g * GRP + hq, 16 * (dhq * 8 + ks), q_stride)) : (v16h) {0};
++        for (int ks = 0; ks < 8; ++ks) qf[ks] = (w < 2 * NCT) ? ld16h(q + IX_Q(rowq, g * GRP + hq, 16 * (dhq * 8 + ks), q_stride)) : (v16h) {0};
+     }
+     sync_lds();   // sort buffer dead before the first K tile lands in the same LDS
+ 
+-    v8f acc[2][3];
++    v8f acc[2][NCT];
+ #pragma unroll
+     for (int a = 0; a < 2; ++a)
+ #pragma unroll
+-        for (int b = 0; b < 3; ++b) acc[a][b] = (v8f) {0, 0, 0, 0, 0, 0, 0, 0};
++        for (int b = 0; b < NCT; ++b) acc[a][b] = (v8f) {0, 0, 0, 0, 0, 0, 0, 0};
+     float m = -__builtin_inff(), l = 0.0f;
+     const float sl2 = scale * 1.44269504088896341f;
+     const int kk = tid & 15, dch = tid >> 4;
+@@ -195,8 +203,8 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+         if (i + 1 < ntile) load_tile(i + 1, kn0, kn1, vn0, vn1);   // whole next tile in flight behind this tile's work
+         sync_lds();                                              // K tile and V^T visible
+         v8f S = (v8f) {0, 0, 0, 0, 0, 0, 0, 0};
+-        if (w < 6) {                                             // scores: wave = (column tile, half of the head dim)
+-            const int ct = w % 3, dh = w / 3;
++        if (w < 2 * NCT) {                                       // scores: wave = (column tile, half of the head dim)
++            const int ct = w % NCT, dh = w / NCT;
+ #pragma unroll
+             for (int ks = 0; ks < 8; ++ks) {
+                 const int kq = dh * 8 + ks;
+@@ -207,7 +215,7 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+             if (dh) *(v8f*) (sSp + (ct * 32 + lane) * 8) = S;
+         }
+         sync_lds();                                              // partial scores of the second head-dim half
+-        if (w < 3) {
++        if (w < NCT) {
+             S += *(const v8f*) (sSp + (w * 32 + lane) * 8);
+             const int col = 16 * w + n, rho = col / GRP;
+             float s[8], mx = -__builtin_inff();
+@@ -238,15 +246,15 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+         }
+         sync_lds();                                              // P, alpha; K tile no longer read
+         {
+-            float al[3];
+-            v16h Bp[3];
++            float al[NCT];
++            v16h Bp[NCT];
+ #pragma unroll
+-            for (int ct = 0; ct < 3; ++ct) { al[ct] = sAlpha[16 * ct + n]; Bp[ct] = ld16h(sP + (16 * ct + n) * LDT); }
++            for (int ct = 0; ct < NCT; ++ct) { al[ct] = sAlpha[16 * ct + n]; Bp[ct] = ld16h(sP + (16 * ct + n) * LDT); }
+ #pragma unroll
+             for (int dt = 0; dt < 2; ++dt) {
+                 const v16h A = ld16h(sV + (16 * (2 * w + dt) + n) * LDT);
+ #pragma unroll
+-                for (int ct = 0; ct < 3; ++ct) {
++                for (int ct = 0; ct < NCT; ++ct) {
+                     v8f c = acc[dt][ct] * al[ct];
+ #ifndef NOPV
+                     acc[dt][ct] = wmma(A, Bp[ct], c);
+@@ -263,26 +271,26 @@ extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(
+         if (i + 1 < ntile) tile(i + 1, kb0, kb1, vb0, vb1, ka0, ka1, va0, va1);
+     }
+ 
+-    // ---- epilogue: acc / l, staged in LDS in two halves of 24 columns, coalesced stores ----
+-    if (w < 3 && hh == 0) sL[16 * w + n] = l;
++    // ---- epilogue: acc / l, staged in LDS in two halves of HCOL columns, coalesced stores ----
++    if (w < NCT && hh == 0) sL[16 * w + n] = l;
+     half_t* sO = (half_t*) sBig;
+     for (int ph = 0; ph < 2; ++ph) {
+         sync_lds();
+ #pragma unroll
+         for (int dt = 0; dt < 2; ++dt)
+ #pragma unroll
+-            for (int ct = 0; ct < 3; ++ct) {
++            for (int ct = 0; ct < NCT; ++ct) {
+                 const int col = 16 * ct + n;
+-                if (col / 24 == ph) {
++                if (col / HCOL == ph) {
+                     const float lv = sL[col];
+ #pragma unroll
+                     for (int r = 0; r < 8; ++r)
+-                        sO[(col - 24 * ph) * LDQ + 16 * (2 * w + dt) + 2 * r + hh] = (half_t) (lv > 0.0f ? acc[dt][ct][r] / lv : 0.0f);
++                        sO[(col - HCOL * ph) * LDQ + 16 * (2 * w + dt) + 2 * r + hh] = (half_t) (lv > 0.0f ? acc[dt][ct][r] / lv : 0.0f);
+                 }
+             }
+         sync_lds();
+-        for (int c = tid; c < 24 * 32; c += 256) {
+-            const int cl = c >> 5, ch = c & 31, col = cl + 24 * ph, rho = col / GRP, h = col - rho * GRP;
++        for (int c = tid; c < HCOL * 32; c += 256) {
++            const int cl = c >> 5, ch = c & 31, col = cl + HCOL * ph, rho = col / GRP, h = col - rho * GRP;
+             const int row = row0 + rho;
+             if (row < R) *(v4u*) (o + IX_O(row, g * GRP + h, ch * 8, o_stride)) = *(const v4u*) (sO + cl * LDQ + ch * 8);
+         }
+diff --git a/exllamav3/modules/qsa_indexer.py b/exllamav3/modules/qsa_indexer.py
+index 0617e2a..aadd6ca 100644
+--- a/exllamav3/modules/qsa_indexer.py
++++ b/exllamav3/modules/qsa_indexer.py
+@@ -77,6 +77,25 @@ def _pf_hip_ready(device) -> bool:
+     return ok
+ 
+ 
++_PF_WMMA16 = {}
++def _pf_wmma_ready(device) -> bool:
++    """16 query heads (Qwen4-35B-A3B) have only the union WMMA kernel (gfx1151, EXL3_HIP_ATTN_WMMA=0 turns it off): first use
++    per device compiles it, a failure keeps the Triton pair on that device."""
++    from exllamav3.util.arch_list import device_index
++    from .attention_fn.qsa_prefill_hip import wmma_enabled, _load_wmma, WMMA_HEADS
++    if not wmma_enabled(device):
++        return False
++    idx = device_index(device)
++    if idx not in _PF_WMMA16:
++        try:
++            _load_wmma(device, WMMA_HEADS[16])
++            _PF_WMMA16[idx] = True
++        except Exception as e:
++            print(f" !! QSA prefill WMMA kernel (16 heads) unavailable on cuda:{idx}, using the Triton pair: {str(e)[:200]}")
++            _PF_WMMA16[idx] = False
++    return _PF_WMMA16[idx]
++
++
+ def tile_candidates(scores, tile_idx, t0):
+     """One tile's top-k as composite int64 keys: the top-k kernel's 16-bit order key (topk_key) above, 0xFFFFFFFF - global
+     index below, -1 for padding and -inf scores (the kernel's own validity test). scores (R, W) fp16 view, tile_idx (R, kp)
+@@ -901,7 +920,8 @@ class QSAIndexer(Module):
+             return o.view(bsz, seq, attn.num_q_heads, attn.head_dim)
+         if (os.environ.get("EXL3_QSA_PF_HIP", "1") == "1" and os.environ.get("EXL3_QSA_PF_DEQ", "1") == "1" and qc is not None
+                 and tq is None and qc[2] == 8 and qc[3] == 8 and bsz == 1 and seq >= 64 and seq <= 4096 * 4
+-                and (attn.num_q_heads, attn.num_kv_heads, attn.head_dim, page_size, indices.shape[1]) == (24, 2, 256, 256, 2080)
++                and (attn.num_q_heads == 24 or (attn.num_q_heads == 16 and _pf_wmma_ready(q.device)))
++                and (attn.num_kv_heads, attn.head_dim, page_size, indices.shape[1]) == (2, 256, 256, 2080)
+                 and q_rows.dtype == torch.half and _pf_hip_ready(q.device)):
+             # stage the used pages as rotated-domain fp16 (one elementwise pass), run the proven fp16 HIP kernel on q rotated by H32/sqrt(32), rotate the output back
+             from .attention_fn.qdeq_triton import qsa_prefill_q8
+diff --git a/tests/check_qsa_wmma_bounds.py b/tests/check_qsa_wmma_bounds.py
+index 1779920..c844000 100644
+--- a/tests/check_qsa_wmma_bounds.py
++++ b/tests/check_qsa_wmma_bounds.py
+@@ -1,4 +1,4 @@
+-"""CPU bounds check for qsa_prefill_wmma.hip (no GPU). usage: python tests/check_qsa_wmma_bounds.py [file.hip]
++"""CPU bounds check for qsa_prefill_wmma.hip (no GPU). usage: python tests/check_qsa_wmma_bounds.py [file.hip [GRP]]; GRP = q heads per kv head, 12 (default) or 8
+  1. static: every global dereference of q / kc / vc / bt / idx / o goes through an IX_* macro, the o store is row-guarded,
+     K/V token and page are clamped (TOKC / PGC), q and idx rows are clamped with min(.., R - 1).
+  2. replay: macros are taken from the source text; every global access of the kernel (idx int4 loads, q fragments, K/V gathers
+@@ -16,6 +16,11 @@ macros = {m.group(1): (m.group(2).replace(" ", "").split(","), m.group(3).strip(
+           for m in re.finditer(r"^#define (\w+)\(([^)]*)\)\s+(.*?)(?://.*)?$", src, re.M)}
+ consts = {m.group(1): int(m.group(2)) for m in re.finditer(r"^#define (\w+)\s+(\d+)\b", src, re.M)}
+ consts["NGRP"] = consts["KPAD"] // 4
++if len(sys.argv) > 2: consts["GRP"] = int(sys.argv[2])          # -DGRP=8 build
++NCOL = consts["NR"] * consts["GRP"]; NCT = NCOL // 16; HCOL = NCOL // 2; NH = 2 * consts["GRP"]
++if consts["GRP"] not in (8, 12) or NCOL % 16 or 2 * NCT > 8: die("unsupported GRP")
++for pat in ("#define NCOL (NR * GRP)", "#define NCT (NCOL / 16)", "#define HCOL (NCOL / 2)", "(w < 2 * NCT)", "c < HCOL * 32"):
++    if pat not in src: die("derived constant changed: " + pat)
+ def mk(name):
+     args, body = macros[name]
+     body = body.replace("(int64_t)", "")
+@@ -39,8 +44,8 @@ LDQ, LDT, SORTN = consts["LDQ"], consts["LDT"], consts["SORTN"]
+ offs = {"sKV": 8448, "sV": 8448 + 0, "sP": 20736, "sSp": 23040}
+ assert int(re.search(r"sBig \+ (\d+)\)", body).group(1)) == 8448
+ lds = [("sort", 4 * SORTN), ("K tile", 2 * (15 * LDQ + 15 * 16 + 8 + 8)), ("V^T", 8448 + 2 * (255 * LDT + 15 + 1)),
+-       ("P", 20736 + 2 * (47 * LDT + 15 + 1)), ("partial scores", 23040 + 4 * ((2 * 32 + 31) * 8 + 8)),
+-       ("out staging", 2 * (23 * LDQ + 16 * 15 + 2 * 7 + 1 + 1)), ("out read", 2 * (23 * LDQ + 31 * 8 + 8))]
++       ("P", 20736 + 2 * ((NCOL - 1) * LDT + 15 + 1)), ("partial scores", 23040 + 4 * (((NCT - 1) * 32 + 31) * 8 + 8)),
++       ("out staging", 2 * ((HCOL - 1) * LDQ + 16 * 15 + 2 * 7 + 1 + 1)), ("out read", 2 * ((HCOL - 1) * LDQ + 31 * 8 + 8))]
+ for n, e in lds:
+     if e > BIG: die(f"LDS overflow {n}: {e} > {BIG}")
+ if consts["NGRP"] * NR > MAXU: die("union exceeds MAXU")
+@@ -54,7 +59,7 @@ def chk(kind, lo, n_el, size, what):
+ 
+ def scenario(ctx, R, q_stride, o_stride, tok_stride, adversarial):
+     npages = ctx // PAGE; ntok = ctx
+-    q_size = (R - 1) * q_stride + 24 * HD; o_size = (R - 1) * o_stride + 24 * HD
++    q_size = (R - 1) * q_stride + NH * HD; o_size = (R - 1) * o_stride + NH * HD
+     kv_size = (ntok - 1) * tok_stride + 2 * HD; idx_size = R * KPAD
+     if adversarial:
+         bt = rng.integers(-2**31, 2**31 - 1, npages); bt[::3] = rng.integers(0, npages, len(bt[::3]))
+@@ -77,8 +82,8 @@ def scenario(ctx, R, q_stride, o_stride, tok_stride, adversarial):
+                     if f >= 0:
+                         key = ((f >> 2) << 6) & 0xFFFFFFFF      # uint32 wrap as in the kernel
+                         ublk.append(key >> 6)
+-            for w in range(6):                           # phase B: q fragments
+-                ctq, dhq = w % 3, w // 3
++            for w in range(2 * NCT):                           # phase B: q fragments
++                ctq, dhq = w % NCT, w // NCT
+                 for ln in (0, 15, 16, 31):
+                     colq = 16 * ctq + (ln & 15); rhoq = colq // GRP; hq = colq - rhoq * GRP
+                     rowq = min(row0 + rhoq, R - 1)
+@@ -93,17 +98,17 @@ def scenario(ctx, R, q_stride, o_stride, tok_stride, adversarial):
+                     tk = TOKC(pg * PAGE + (t0 % PAGE) + (kk & 3), ntok)
+                     for dch in (0, 15):
+                         chk("kv", IX_KV(tk, g, dch * 16, tok_stride), 16, kv_size, (tk, g))
+-            for c in range(24 * 32 * 2):                 # phase D: stores
+-                ph = c // (24 * 32); cc = c % (24 * 32); cl = cc >> 5; ch = cc & 31
+-                col = cl + 24 * ph; rho = col // GRP; h = col - rho * GRP; row = row0 + rho
++            for c in range(HCOL * 32 * 2):                 # phase D: stores
++                ph = c // (HCOL * 32); cc = c % (HCOL * 32); cl = cc >> 5; ch = cc & 31
++                col = cl + HCOL * ph; rho = col // GRP; h = col - rho * GRP; row = row0 + rho
+                 if row < R: chk("o", IX_O(row, g * GRP + h, ch * 8, o_stride), 8, o_size, (row, h))
+         if len(ublk) > MAXU - 8: viol.append(("union", "too many", len(ublk), 0, MAXU))
+ 
+ for ctx in (16384, 131072, 163840):
+     for R in (1, 2, 3, 5, 2048, 8190, 8192):
+         for adv in (False, True):
+-            scenario(ctx, R, 24 * HD, 24 * HD, 2 * HD, adv)
+-    scenario(ctx, 4097, 3 * 24 * HD, 24 * HD, 2 * HD + 64, True)       # padded strides
++            scenario(ctx, R, NH * HD, NH * HD, 2 * HD, adv)
++    scenario(ctx, 4097, 3 * NH * HD, NH * HD, 2 * HD + 64, True)       # padded strides
+ if viol:
+     print("FAIL: %d violations, first: %s" % (len(viol), viol[:3])); sys.exit(1)
+ print("replay ok")
+diff --git a/tests/test_qsa_prefill_heads.py b/tests/test_qsa_prefill_heads.py
+new file mode 100644
+index 0000000..c02b1ce
+--- /dev/null
++++ b/tests/test_qsa_prefill_heads.py
+@@ -0,0 +1,58 @@
++"""Sparse prefill attention kernel (gfx1151) for 24 query heads (Qwen3.8 Flash-Next) and 16 (Qwen4-35B-A3B) against a float64 reference. Every output is written into
++the middle of a larger buffer whose borders must stay untouched."""
++import pytest
++import torch
++
++pytestmark = [pytest.mark.gpu, pytest.mark.ext]
++
++DEV = torch.device("cuda:0")
++MARK = 123.0
++
++
++def guarded(shape, dtype):
++    n = int(torch.tensor(shape).prod())
++    buf = torch.full((n + 8192,), MARK, dtype = dtype, device = DEV)
++    return buf, buf[4096 : 4096 + n].view(shape)
++
++
++def borders_ok(buf):
++    return bool((buf[:4096] == MARK).all() and (buf[-4096:] == MARK).all())
++
++@pytest.fixture(autouse = True)
++def _gfx1151_only():
++    from exllamav3.util.arch_list import device_arch
++    if not torch.version.hip or device_arch(DEV).split(":")[0] != "gfx1151":
++        pytest.skip("kernels are built for gfx1151")
++
++
++@pytest.mark.parametrize("heads", [16, 24])
++@pytest.mark.parametrize("rows", [1, 3, 64, 257, 1024])
++def test_sparse_attention(heads, rows):
++    from exllamav3.modules.attention_fn.qsa_prefill_hip import qsa_prefill_wmma
++    torch.manual_seed(rows * heads)
++    pages, ctx = 40, 32 * 256
++    k = torch.randn(pages * 256, 2, 256, device = DEV).half()
++    v = torch.randn(pages * 256, 2, 256, device = DEV).half()
++    q = torch.randn(rows, heads, 256, device = DEV).half()
++    bt = torch.randperm(pages, device = DEV)[:32].int()
++    idx = torch.full((rows, 2080), -1, dtype = torch.int32, device = DEV)
++    for r in range(rows):                  # blocks of 4 tokens, then a partial tail block
++        nb = 512 if r % 3 else 100 + r % 7
++        b = torch.randperm(ctx // 4 - 1, device = DEV)[:nb].sort().values
++        idx[r, : nb * 4] = (b[:, None] * 4 + torch.arange(4, device = DEV)).flatten().int()
++        tail = r % 4
++        idx[r, nb * 4 : nb * 4 + tail] = ctx - 4 + torch.arange(tail, device = DEV).int()
++    buf, out = guarded((rows, heads, 256), torch.half)
++    qsa_prefill_wmma(q, k, v, idx, 256 ** -0.5, bt, 256, out = out)
++    assert borders_ok(buf)
++    g = heads // 2
++    worst = 0.0
++    for r in range(0, rows, max(1, rows // 48)):
++        t = idx[r][idx[r] >= 0].long()
++        phys = bt[t // 256].long() * 256 + t % 256
++        for kv in range(2):
++            s = q[r, kv * g : (kv + 1) * g].double() @ k[phys, kv].double().T * 256 ** -0.5
++            ref = s.softmax(-1) @ v[phys, kv].double()
++            worst = max(worst, float((out[r, kv * g : (kv + 1) * g].double() - ref).norm() / ref.norm()))
++    print(f"heads {heads} rows {rows} rel err {worst:.2e}")
++    assert worst < 2e-3

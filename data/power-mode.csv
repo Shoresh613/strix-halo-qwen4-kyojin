@@ -1,0 +1,17 @@
+run,task,tok_s
+1,edit existing code,92.4
+1,tool-call JSON,91.6
+1,new TypeScript module,96.2
+1,code with 25K context,70.2
+2,edit existing code,91.1
+2,tool-call JSON,91.0
+2,new TypeScript module,94.1
+2,code with 25K context,69.4
+3,edit existing code,90.0
+3,tool-call JSON,91.7
+3,new TypeScript module,94.2
+3,code with 25K context,69.2
+4,edit existing code,92.6
+4,tool-call JSON,89.8
+4,new TypeScript module,93.9
+4,code with 25K context,69.1
