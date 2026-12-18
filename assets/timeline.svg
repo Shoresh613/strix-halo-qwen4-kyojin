@@ -1,23 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 266" width="640" height="266" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Qwen4-35B-A3B generation speed after each step, from 22.8 to 58.7 tokens per second">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 300" width="640" height="300" font-family="-apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img" aria-label="Qwen4-35B-A3B generation speed after each step, from 22.8 to 67.1 tokens per second">
 <style>.bg{fill:#fcfcfb}.t1{fill:#0b0b0b}.t2{fill:#52514e}.base{stroke:#8a8983}.bar{fill:#b4b2a9}.best{fill:#2a78d6}@media (prefers-color-scheme: dark){.bg{fill:#1a1a19}.t1{fill:#ffffff}.t2{fill:#c3c2b7}.base{stroke:#6b6a64}.bar{fill:#5f5e58}.best{fill:#3987e5}}</style>
-<rect class="bg" width="640" height="266" rx="8"/>
+<rect class="bg" width="640" height="300" rx="8"/>
 <text class="t1" x="16" y="25" font-size="15" font-weight="600">Same model, same three prompts, same computer</text>
 <text class="t2" x="16" y="44" font-size="12">Qwen4-35B-A3B 4.17 bpw EXL3 · Ryzen AI Max+ 395 · one session · tokens/s, cumulative steps</text>
 <text class="t1" x="180" y="77" font-size="12" text-anchor="end">It loads</text>
-<path class="bar" d="M190,62 H335.7 q4,0 4,4 V78 q0,4 -4,4 H190 Z"><title>It loads: 22.8 tok/s</title></path>
-<text class="t1" x="346.7" y="77" font-size="12" font-weight="400">22.8</text>
+<path class="bar" d="M190,62 H314.3 q4,0 4,4 V78 q0,4 -4,4 H190 Z"><title>It loads: 22.8 tok/s</title></path>
+<text class="t1" x="325.3" y="77" font-size="12" font-weight="400">22.8</text>
 <text class="t1" x="180" y="111" font-size="12" text-anchor="end">+ fused MoE</text>
-<path class="bar" d="M190,96 H360.4 q4,0 4,4 V112 q0,4 -4,4 H190 Z"><title>+ fused MoE: 26.6 tok/s</title></path>
-<text class="t1" x="371.4" y="111" font-size="12" font-weight="400">26.6</text>
+<path class="bar" d="M190,96 H335.5 q4,0 4,4 V112 q0,4 -4,4 H190 Z"><title>+ fused MoE: 26.6 tok/s</title></path>
+<text class="t1" x="346.5" y="111" font-size="12" font-weight="400">26.6</text>
 <text class="t1" x="180" y="145" font-size="12" text-anchor="end">+ dense K8 attention</text>
-<path class="bar" d="M190,130 H492.1 q4,0 4,4 V146 q0,4 -4,4 H190 Z"><title>+ dense K8 attention: 46.6 tok/s</title></path>
-<text class="t1" x="503.1" y="145" font-size="12" font-weight="400">46.6</text>
+<path class="bar" d="M190,130 H448.4 q4,0 4,4 V146 q0,4 -4,4 H190 Z"><title>+ dense K8 attention: 46.6 tok/s</title></path>
+<text class="t1" x="459.4" y="145" font-size="12" font-weight="400">46.6</text>
 <text class="t1" x="180" y="179" font-size="12" text-anchor="end">+ merged projections, PLE</text>
-<path class="bar" d="M190,164 H516.4 q4,0 4,4 V180 q0,4 -4,4 H190 Z"><title>+ merged projections, PLE: 50.3 tok/s</title></path>
-<text class="t1" x="527.4" y="179" font-size="12" font-weight="400">50.3</text>
+<path class="bar" d="M190,164 H469.2 q4,0 4,4 V180 q0,4 -4,4 H190 Z"><title>+ merged projections, PLE: 50.3 tok/s</title></path>
+<text class="t1" x="480.2" y="179" font-size="12" font-weight="400">50.3</text>
 <text class="t1" x="180" y="213" font-size="12" text-anchor="end">+ performance mode</text>
-<path class="best" d="M190,198 H571.8 q4,0 4,4 V214 q0,4 -4,4 H190 Z"><title>+ performance mode: 58.7 tok/s</title></path>
-<text class="t1" x="582.8" y="213" font-size="12" font-weight="600">58.7</text>
-<line class="base" x1="190" x2="190" y1="56" y2="224"/>
-<text class="t2" x="16" y="254" font-size="11">512 tokens per prompt, thinking off, temperature 0. One run per step.</text>
+<path class="bar" d="M190,198 H516.6 q4,0 4,4 V214 q0,4 -4,4 H190 Z"><title>+ performance mode: 58.7 tok/s</title></path>
+<text class="t1" x="527.6" y="213" font-size="12" font-weight="400">58.7</text>
+<text class="t1" x="180" y="247" font-size="12" text-anchor="end">+ two-stage draft head</text>
+<path class="best" d="M190,232 H563.8 q4,0 4,4 V248 q0,4 -4,4 H190 Z"><title>+ two-stage draft head: 67.1 tok/s</title></path>
+<text class="t1" x="574.8" y="247" font-size="12" font-weight="600">67.1</text>
+<line class="base" x1="190" x2="190" y1="56" y2="258"/>
+<text class="t2" x="16" y="288" font-size="11">512 tokens per prompt, thinking off, temperature 0. One run per step, four for the last.</text>
 </svg>

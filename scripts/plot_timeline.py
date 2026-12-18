@@ -7,10 +7,11 @@ steps = {}
 for r in csv.DictReader(open(ROOT / "data/timeline.csv")):
     steps.setdefault(r["step"], []).append((int(r["tokens"]), float(r["ms"])))
 labels = {"generic paths": "It loads", "fused MoE": "+ fused MoE", "dense K8 attention": "+ dense K8 attention",
-          "merged projections, PLE, WIDE8=0": "+ merged projections, PLE", "board in performance mode": "+ performance mode"}
+          "merged projections, PLE, WIDE8=0": "+ merged projections, PLE", "board in performance mode": "+ performance mode",
+          "two-stage draft head": "+ two-stage draft head"}
 vals = [(labels[s], 1000 * sum(n for n, _ in v) / sum(m for _, m in v)) for s, v in steps.items()]
 
-W, left, right, top, row, bar, vmax = 640, 190, 56, 62, 34, 20, 60
+W, left, right, top, row, bar, vmax = 640, 190, 56, 62, 34, 20, 70
 H = top + row * len(vals) + 34
 x = lambda v: left + (W - left - right) * v / vmax
 out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" '
@@ -28,7 +29,7 @@ for i, (name, v) in enumerate(vals):
             f'<path class="{"best" if last else "bar"}" d="M{left},{y} H{x(v) - 4:.1f} q4,0 4,4 V{y + bar - 4} q0,4 -4,4 H{left} Z"><title>{name}: {v:.1f} tok/s</title></path>',
             f'<text class="t1" x="{x(v) + 7:.1f}" y="{y + 15}" font-size="12" font-weight="{600 if last else 400}">{v:.1f}</text>']
 out += [f'<line class="base" x1="{left}" x2="{left}" y1="{top - 6}" y2="{top + row * len(vals) - 8}"/>',
-        f'<text class="t2" x="16" y="{H - 12}" font-size="11">512 tokens per prompt, thinking off, temperature 0. One run per step.</text>', "</svg>"]
+        f'<text class="t2" x="16" y="{H - 12}" font-size="11">512 tokens per prompt, thinking off, temperature 0. One run per step, four for the last.</text>', "</svg>"]
 (ROOT / "assets").mkdir(exist_ok=True)
 (ROOT / "assets/timeline.svg").write_text("\n".join(out) + "\n")
 print([(n, round(v, 1)) for n, v in vals])
