@@ -1,0 +1,43 @@
+task,draft_head,round,tok_s
+swedish prose,full,1,40.0
+swedish prose,full,2,48.0
+swedish prose,full,3,48.5
+swedish prose,two-stage,1,52.4
+swedish prose,two-stage,2,52.0
+swedish prose,two-stage,3,52.1
+python LRU cache,full,1,63.1
+python LRU cache,full,2,65.3
+python LRU cache,full,3,66.2
+python LRU cache,two-stage,1,72.7
+python LRU cache,two-stage,2,72.4
+python LRU cache,two-stage,3,73.2
+garden plan,full,1,55.3
+garden plan,full,2,57.1
+garden plan,full,3,55.5
+garden plan,two-stage,1,60.5
+garden plan,two-stage,2,60.7
+garden plan,two-stage,3,61.0
+edit existing code,full,1,85.8
+edit existing code,full,2,87.4
+edit existing code,full,3,88.5
+edit existing code,two-stage,1,90.7
+edit existing code,two-stage,2,91.8
+edit existing code,two-stage,3,93.4
+tool-call JSON,full,1,79.8
+tool-call JSON,full,2,80.7
+tool-call JSON,full,3,80.0
+tool-call JSON,two-stage,1,86.9
+tool-call JSON,two-stage,2,85.6
+tool-call JSON,two-stage,3,87.4
+short swedish answer,full,1,50.8
+short swedish answer,full,2,50.6
+short swedish answer,full,3,50.9
+short swedish answer,two-stage,1,53.4
+short swedish answer,two-stage,2,55.2
+short swedish answer,two-stage,3,52.8
+new TypeScript module,full,1,70.6
+new TypeScript module,full,2,71.4
+new TypeScript module,full,3,71.2
+new TypeScript module,two-stage,1,76.2
+new TypeScript module,two-stage,2,76.7
+new TypeScript module,two-stage,3,76.2

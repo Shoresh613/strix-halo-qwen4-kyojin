@@ -6,7 +6,7 @@ The model wasn't the problem. Kyojin's fast GPU code is hand-written for Flash-N
 
 ![Generation speed after each step](assets/timeline.svg)
 
-**Full disclosure:** the code was written by AI tools, OpenAI Codex and Claude. I set the goals, kept asking why it wasn't faster, and flipped the power switch. It all ran on my own machine.
+**Full disclosure:** Couldn't have done this without OpenAI Codex and Claude.
 
 ## TL;DR
 
@@ -14,7 +14,8 @@ The model wasn't the problem. Kyojin's fast GPU code is hand-written for Flash-N
 2. **Coding is faster still.** New code, code edits and tool-call JSON run at **90–96 tok/s** in performance mode. I didn't run those tasks at the start, so don't read it as "22 to 96".
 3. **One thing dominated.** Getting the 8-bit attention layers off the slow path took the benchmark from 26.7 to 46.6 tok/s.
 4. **Reading got faster too:** a 31K-token prompt went from about 1,400 to 1,940 tok/s in quiet mode.
-5. **Check your power mode.** It gave 13–25 % on generation for no code at all. It also took the GPU to 101 °C.
+5. **Newest addition:** a smaller draft head for MTP made generation another **9 % faster**. It came after the chart above, so it isn't included there.
+6. **Check your power mode.** It gave 13–25 % on generation for no code at all. It also took the GPU to 101 °C.
 
 ## The rig
 
@@ -79,9 +80,32 @@ I was sure generation slowed down with long context. It doesn't, at least not up
 
 What does grow is reading time. Two more hand-written kernels, for attention and for the mixer between layers, were locked to Flash-Next's dimensions. With them built for Qwen4, 65K tokens took 33 seconds instead of 45.
 
+### 7. A cheaper way to guess
+
+MTP has to pick a token for every guess, and Qwen4 read its whole 248,320-row output head to do it. Flash-Next comes with a smaller two-stage head that first makes a shortlist and then computes exact scores for the best few. Kyojin already had both the code and a tool for building one, so Qwen4 only needed its own file.
+
+I collected about 8,900 real draft inputs from Qwen4 and built it. One guess now takes **0.48 ms instead of 1.59 ms**. I had guessed "a few percent" overall. It was 9:
+
+| Task, one agent in quiet mode | Full head | Two-stage head | Gain |
+|---|---:|---:|---:|
+| Edit existing code | 87 | **92** | 6 % |
+| Tool-call JSON | 80 | **87** | 8 % |
+| New TypeScript module | 71 | **76** | 7 % |
+| Python LRU cache | 65 | **73** | 12 % |
+| Garden plan | 56 | **61** | 8 % |
+| Swedish prose | 45 | **52** | 15 % |
+| Short Swedish answer | 51 | **54** | 6 % |
+| **All together** | **61.8** | **67.6** | **9 %** |
+
+Three rounds each, 256 tokens per task, all other changes in place. The Swedish prose gain is probably a bit flattering, because the very first run with the full head was unusually slow.
+
+The small head picked the same token as the full one in 99.65 % of 2,835 held-out cases, and the main model still checks every guess. Four of the seven answers were identical. The other three were worded differently, probably from small rounding differences.
+
+With four agents at once it made no difference: still about 96 tok/s in total. I haven't measured it in performance mode yet.
+
 ## Which change did what
 
-To check the story, I turned off one change at a time in the same build. Quiet mode, mean of two rounds, with Kyojin's own `tools/bench.py` prompts, so don't compare these numbers with the table above.
+To check the story, I turned off one change at a time in the same build. This was before the two-stage draft head. Quiet mode, mean of two rounds, with Kyojin's own `tools/bench.py` prompts, so don't compare these numbers with the table above.
 
 | Build | Prose | Chat | Code | Read 31K tokens |
 |---|---:|---:|---:|---:|
@@ -157,6 +181,20 @@ Then measure:
 python /path/to/strix-halo-qwen4-kyojin/scripts/bench.py
 ```
 
+### Optional: the two-stage draft head
+
+This is the 9 % from step 7. Run it in the patched Kyojin checkout, with the server stopped:
+
+```bash
+R=/path/to/strix-halo-qwen4-kyojin M=/path/to/Qwen4-35B-A3B-exl3
+python $R/scripts/capture_draft_inputs.py $M draft-capture
+python tools/qwen/draft2s_pack.py draft-capture/W.npy draft-capture $M/draft2s.st
+```
+
+The capture took four minutes and needs 2 GB of disk for a temporary file. The result is 278 MB. The server picks up `draft2s.st` by itself at the next start; rename the file to turn it off.
+
+### The patches
+
 | Patch | What it does |
 |---|---|
 | `01-load` | Architecture name, 128-wide n-gram rows. The others need it to be useful. |
@@ -170,12 +208,12 @@ I've asked the Kyojin maintainers whether they want this upstream: [issue #258](
 
 ## What's left
 
-The MTP drafter reads the whole output head for every guess, about 1.45 ms each time. Flash-Next ships with a two-stage head that reads far less. Qwen4 has none yet, and building one is next. I'd guess a few percent.
+Measuring the two-stage head in performance mode, and perplexity for dense K8 and the fused MoE. As for speed, I don't know of any more easy wins.
 
 ## Files
 
 - `data/` has the measurements behind the tables
-- `scripts/bench.py` is the three-prompt benchmark, `scripts/plot_timeline.py` draws the chart
+- `scripts/bench.py` is the three-prompt benchmark, `scripts/plot_timeline.py` draws the chart, and the other two prepare the model
 - `patches/` is derived from Kyojin, which is MIT licensed; see `patches/LICENSE`
 
 Thanks to turboderp for ExLlamaV3 and the quantized model, and to Yamz-Labs for Kyojin. The fast kernels were already there. They just needed to hear about another model.
